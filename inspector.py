@@ -2,6 +2,7 @@
 import datetime as dt
 import json
 import queue
+import sqlite3
 import threading
 from pathlib import Path
 
@@ -240,6 +241,9 @@ class Plot(W.QWidget):
         self.draw_badge(painter, f"{price:.2f}", (right+self.width())/2, active_y-9, "#ffffff")
 
 
+from candlechart import DailyPlot, historical_five, benchmarks
+
+
 class Inspector(W.QWidget):
     def __init__(self,terminal,market):
         super().__init__(terminal)
@@ -270,13 +274,21 @@ class Inspector(W.QWidget):
 
         controls=W.QHBoxLayout()
         controls.setSpacing(6)
-        controls.addWidget(W.QLabel("分时走势",objectName="sectionTitle"))
+        self.mode=W.QComboBox()
+        self.mode.addItems(["分时走势","日 K","周 K","月 K"])
+        self.mode.setAccessibleName("图表周期")
+        controls.addWidget(self.mode)
+        indicator=W.QComboBox()
+        indicator.addItems(["成交量","MACD","KDJ","RSI","BOLL","基准比较"])
+        controls.addWidget(indicator)
         controls.addStretch()
         code=W.QLineEdit(terminal.symbol)
         code.setPlaceholderText("代码或股票简称")
         code.setAccessibleName("股票代码或简称")
         code.setMaximumWidth(160)
         date=W.QDateEdit(C.QDate.currentDate())
+        if date.date().dayOfWeek()>5:
+            date.setDate(date.date().addDays(5-date.date().dayOfWeek()))
         date.setCalendarPopup(True)
         date.setDisplayFormat("yyyy-MM-dd")
         date.setAccessibleName("选择分时日期")
@@ -288,6 +300,11 @@ class Inspector(W.QWidget):
         plot=Plot()
         self.plot=plot
         layout.addWidget(plot,1)
+        daily=DailyPlot()
+        layout.addWidget(daily,1)
+        daily.hide()
+        indicator.currentTextChanged.connect(daily.set_indicator)
+        daily.inspect_date.connect(lambda value: self.select_stock(self.symbol,C.QDate.fromString(value,"yyyy-MM-dd")))
 
         decision_header=W.QHBoxLayout()
         decision_header.addWidget(W.QLabel("决策与成交",objectName="sectionTitle"))
@@ -306,6 +323,9 @@ class Inspector(W.QWidget):
         evidence = {}
         previous_volumes=[]
         def explain(hm):
+            if self.series_status.startswith("历史五分钟"):
+                detail.setText("五分钟历史数据无法复核逐分钟触发条件。 "+ " ".join(evidence.get(hm,[])))
+                detail.show();return
             rows={r[0]:r for r in plot.rows}
             row=rows[hm]
             opening=[rows.get(f"09{m}") for m in range(30,45)]
@@ -336,6 +356,21 @@ class Inspector(W.QWidget):
             sym = next((s for s,n in terminal.names.items() if n==query),query)
             if len(sym)==6 and sym.isdigit():sym=("sh" if sym.startswith("6") else "sz")+sym
             day = date.date().toString("yyyyMMdd")
+            iso=date.date().toString("yyyy-MM-dd")
+            weekend=date.date().dayOfWeek()>5
+            period=("minute","day","week","month")[self.mode.currentIndex()]
+            daily_mode=period!="minute"
+            indicator.setVisible(daily_mode)
+            daily.events={}
+            if daily_mode:
+                for d,rule in terminal.review.db.execute("SELECT DISTINCT day,rule FROM signals WHERE sym=? AND day<=?",(sym,day)):
+                    daily.events.setdefault(d[:4]+"-"+d[4:6]+"-"+d[6:],set()).add(rule)
+                for found,outcome in terminal.review.db.execute("SELECT found,outcome FROM account_actions WHERE sym=? AND profile=? AND substr(found,1,10)<=?",(sym,terminal.active_id,iso)):
+                    daily.events.setdefault(found[:10],set()).add(found[11:19]+" "+outcome)
+                for stamp,side in terminal.account.db.execute("SELECT stamp,side FROM fills WHERE symbol=? AND substr(stamp,1,10)<=?",(sym,iso)):
+                    daily.events.setdefault(stamp[:10],set()).add(side)
+            plot.setVisible(not daily_mode);daily.setVisible(daily_mode)
+            daily.bars=[];daily.status="正在读取日 K";daily.update()
             plot.rows=[];plot.marks={};plot.update();log.clear();detail.clear();detail.hide();evidence.clear();previous_volumes.clear();today_volume.clear()
             if len(sym)!=8 or not market.main_board(sym):
                 self.symbol=None
@@ -343,7 +378,7 @@ class Inspector(W.QWidget):
                 self.update_quote()
                 return
             self.symbol=sym
-            self.series_status="正在读取分时"
+            self.series_status="正在读取日 K" if daily_mode else "正在读取分时"
             self.update_quote()
             notes = []
             for hm,rule,found,outcome in terminal.review.db.execute("SELECT hm,rule,found,outcome FROM signals WHERE sym=? AND day=? ORDER BY hm,rule",(sym,day)):
@@ -366,7 +401,30 @@ class Inspector(W.QWidget):
                     notes.append(f"{hm[:2]}:{hm[2:]}  {kind} {headline} · 公开 {pub} · 取得 {seen} · {url}")
             log.setPlainText("\n".join(sorted(notes)) or "本地没有该股当日的信号或本账户成交记录，个股监控覆盖情况未知。")
             def fetch():
-                days=[];data=None
+                days=[];data=None;refs={}
+                if daily_mode:
+                    bars=[]
+                    try:
+                        start=(dt.date.fromisoformat(iso)-dt.timedelta(days={"day":400,"week":1800,"month":7400}[period])).isoformat()
+                        raw=json.loads(market.read(f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},{period},{start},{iso},250,qfq"))
+                        stock=raw["data"][sym]
+                        adjusted=stock.get("qfq"+period)
+                        for row in (adjusted or stock.get(period) or []):
+                            if row[0]<=iso:
+                                o,c,h,l=map(float,row[1:5])
+                                if 0<l<=min(o,c)<=max(o,c)<=h:bars.append((row[0],o,c,h,l,float(row[5])))
+                        bars=sorted(bars)
+                        basis="前复权" if adjusted else "未复权"
+                        status=f"{basis}{dict(day='日',week='周',month='月')[period]} K · 截至 {bars[-1][0]}" if bars else "行情源未返回该时段日 K"
+                    except Exception:
+                        bars=[];status="日 K 读取失败，可重新查询"
+                    inbox.put((token,status,[],[],{},bars,{}))
+                    if bars:
+                        refs=benchmarks(market,sym,period,start,iso)
+                        inbox.put((token,None,None,None,None,None,refs))
+                    return
+                if weekend:
+                    inbox.put((token,"周末休市，可切换日 K 查看此前走势",[],[],{},[],{}));return
                 try:
                     days=market.minute_data(sym)
                     data=next((d for d in days if d["date"]==day),None)
@@ -374,26 +432,47 @@ class Inspector(W.QWidget):
                     status="分钟行情" if rows else "行情源未返回该日数据"
                 except Exception:
                     rows=[];status="分时读取失败，可重新查询"
+                try:
+                    with sqlite3.connect(market.ROOT/"历史分钟行情.sqlite3",timeout=3) as cache:
+                        cache.execute("CREATE TABLE IF NOT EXISTS minutes(sym,day,data,PRIMARY KEY(sym,day))")
+                        for item in days:
+                            if item.get("data"):
+                                cache.execute("INSERT INTO minutes VALUES(?,?,?) ON CONFLICT(sym,day) DO UPDATE SET data=excluded.data WHERE length(excluded.data)>=length(data)",(sym,item["date"],json.dumps(item["data"])))
+                        if not rows:
+                            saved=cache.execute("SELECT data FROM minutes WHERE sym=? AND day=?",(sym,day)).fetchone()
+                            if saved:
+                                data={"data":json.loads(saved[0])};rows=series(data["data"]);status="已保存的历史一分钟行情"
+                except (OSError,sqlite3.Error,ValueError):pass
                 if not rows and sym=="sz000711" and day=="20261116":
                     sample=Path(__file__).with_name("711minute.json")
                     if sample.exists():
                         with sample.open(encoding="utf8") as f:rows=series(json.load(f)["data"])
                         status="本地历史分时样本"
+                if not rows:
+                    try:
+                        rows=historical_five(market,sym,iso)
+                        if rows:status="历史五分钟 · 每点为五分钟收盘价"
+                    except Exception:pass
                 def volumes(d):return {v[0]:float(v[2]) for v in (line.split() for line in d.get("data",[]))}
                 past=sorted((d for d in days if d["date"]<day),key=lambda d:d["date"],reverse=True)[:2]
-                inbox.put((token,status,rows,[volumes(d) for d in past],volumes(data or {})))
+                inbox.put((token,status,rows,[volumes(d) for d in past],volumes(data or {}),[],{}))
             threading.Thread(target=fetch,daemon=True).start()
 
         def receive():
             while not inbox.empty():
-                token,status,rows,prior,volumes=inbox.get_nowait()
+                token,status,rows,prior,volumes,bars,refs=inbox.get_nowait()
                 if token==generation:
+                    if status is None:
+                        daily.refs=refs;daily.update();continue
                     self.series_status=status
+                    daily.load(bars);daily.status=status;daily.update()
                     plot.rows=rows;previous_volumes[:]=prior;today_volume.update(volumes);plot.update()
                     self.update_quote()
         timer=C.QTimer(self);timer.timeout.connect(receive);timer.start(100)
         button.clicked.connect(search);code.returnPressed.connect(search)
         self.code,self.date,self.search=code,date,search
+        self.daily=daily
+        self.mode.currentIndexChanged.connect(search)
         refresh=C.QTimer(self);refresh.setInterval(60000);refresh.timeout.connect(lambda: search() if self.isVisible() and date.date()==C.QDate.currentDate() else None);refresh.start()
         date.dateChanged.connect(search)
         search()
@@ -413,7 +492,10 @@ class Inspector(W.QWidget):
         self.stock_name.setText(self.terminal.names.get(symbol,symbol[2:]))
         self.stock_meta.setText(f"{symbol[2:]}　·　{exchange}主板　·　{self.series_status}")
         color="#627084"
-        if selected==today and quote and quote[2].date()==today:
+        if self.mode.currentIndex()>0 and self.daily.bars:
+            self.price.setText(f"{self.daily.bars[-1][2]:.2f}")
+            self.change.setText(self.mode.currentText()+"末价")
+        elif selected==today and quote and quote[2].date()==today:
             self.price.setText(f"{quote[0]:.2f}")
             change=quote[1]
             self.change.setText(f"{change:+.2f}%" if change else "0.00%")
@@ -429,5 +511,6 @@ class Inspector(W.QWidget):
     def select_stock(self,symbol,date=None):
         self.code.setText(symbol)
         if date is not None:
+            self.mode.blockSignals(True);self.mode.setCurrentIndex(0);self.mode.blockSignals(False)
             self.date.blockSignals(True);self.date.setDate(date);self.date.blockSignals(False)
         self.search()

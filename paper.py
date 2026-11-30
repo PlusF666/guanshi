@@ -14,6 +14,20 @@ def commission(gross):
 def live(t):
     return t.weekday()<5 and ("0930"<=t.strftime("%H%M")<"1130" or "1300"<=t.strftime("%H%M")<"1457")
 
+def entry_block(quote, now):
+    if not quote or not 0 <= (now-quote[2]).total_seconds() <= 60:
+        return "缺少当时有效报价"
+    if len(quote)<9 or quote[8] is None:
+        return "缺少开盘价或昨收"
+    if quote[8]>0.03:
+        return "高开超过3%"
+    bid,ask=fen(quote[4]),fen(quote[6])
+    if not (0<bid<=ask and quote[5]>0 and quote[7]>0):
+        return "缺少有效双边盘口"
+    if (ask-bid)*1000>bid*2:
+        return "买卖价差超过0.20%"
+    return ""
+
 class Account:
     def __init__(self,path,capital=500000):
         if type(capital) is not int or capital<=0:raise ValueError("本金必须为正整数分")
@@ -29,7 +43,7 @@ class Account:
             self.db.execute("BEGIN IMMEDIATE")
             s=self.state()
             if fn(s):self.db.execute("UPDATE paper SET state=? WHERE id=1",(json.dumps(s,ensure_ascii=False),))
-    def signal(self,day,hm,symbol,found):
+    def signal(self,day,hm,symbol,found,*,filtered=False):
         if not main_board(symbol):return
         if not live(found) or day!=found.strftime("%Y%m%d"):return
         end=found.replace(hour=int(hm[:2]),minute=int(hm[2:]),second=0,microsecond=0)+dt.timedelta(minutes=1)
@@ -37,7 +51,7 @@ class Account:
         key=day+hm+symbol
         def stage(s):
             if s["position"] or s["pending"] or s["last"]==key:return False
-            s.update(last=key,pending=dict(side="买入",symbol=symbol,time=found.isoformat(),reason=hm+" 连续确认"),note="等待后续卖一报价")
+            s.update(last=key,pending=dict(side="买入",symbol=symbol,time=found.isoformat(),filtered=filtered,reason=hm+(" 量价确认与执行过滤 v2" if filtered else " 连续确认")),note="等待后续卖一报价")
             return True
         self.update(stage)
     def scan(self,quotes,now):
@@ -54,7 +68,7 @@ class Account:
             if order and order["side"]=="买入" and (now-dt.datetime.fromisoformat(order["time"])).total_seconds()>90:
                 s.update(pending=None,note="买入候单超时");return True
             if not q:return False
-            last,_,stamp,vol,bid,bids,ask,asks=q
+            last,_,stamp,vol,bid,bids,ask,asks=q[:8]
             if pos and stamp.isoformat()>=pos["marked"]:
                 pos.update(mark=fen(last),marked=stamp.isoformat())
             if not(live(now) and live(stamp) and vol and 0<=(now-stamp).total_seconds()<=60):return bool(pos)
@@ -65,6 +79,11 @@ class Account:
                 return True
             if not order or stamp<=dt.datetime.fromisoformat(order["time"]):return bool(pos)
             buy=order["side"]=="买入"
+            if buy and order.get("filtered"):
+                block=entry_block(q,now)
+                if block:
+                    s.update(pending=None,note="成交前取消："+block)
+                    return True
             price=fen(ask if buy else bid)
             if price<=0:return bool(pos)
             qty=(min(s["cash"]//price,int(asks)*100)//100)*100 if buy else pos["shares"]

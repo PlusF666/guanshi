@@ -59,7 +59,14 @@ def quotes(symbols,book=False):
                 continue
             stamp=dt.datetime.strptime(f[30],"%Y%m%d%H%M%S").replace(tzinfo=CN)
             quote=(float(f[3]),float(f[32]),stamp,int(float(f[6])))
-            if book:quote+=(float(f[9] or 0),int(float(f[10] or 0)),float(f[19] or 0),int(float(f[20] or 0)))
+            if book:
+                quote+=(float(f[9] or 0),int(float(f[10] or 0)),float(f[19] or 0),int(float(f[20] or 0)))
+                try:
+                    prev,opening=(round(float(f[i])*100) for i in (4,5))
+                    gap=(opening-prev)/prev if min(opening,prev)>0 else None
+                except (ValueError,OverflowError):
+                    gap=None
+                quote+=(gap,)
             out[symbol]=quote
         except (IndexError,ValueError):
             continue
@@ -123,15 +130,14 @@ def run(stop, updates,book=False):
         above={}
         day=""
         reported=set()
-        def log(symbol,hm,kind,price,metrics=None):
+        def log(symbol,hm,kind,price):
             cur=db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,?,?)",(day,symbol,hm,kind,price))
             first_found=dt.datetime.now(CN)
             key=(symbol,hm,kind)
             if book and kind in ("分钟突破","连续确认") and key not in reported:
                 reported.add(key)
-                if metrics and cur.rowcount and kind=="连续确认":updates.put(("candidate",(day,hm,symbol,first_found,*metrics)))
                 updates.put(("review_signal",(day,hm,symbol,kind,first_found,bool(cur.rowcount))))
-            if book and kind=="连续确认":
+            if book and cur.rowcount and kind=="连续确认":
                 found=first_found
                 if session(found):
                     end=found.replace(hour=int(hm[:2]),minute=int(hm[2:]),second=0,microsecond=0)+dt.timedelta(minutes=1)
@@ -142,17 +148,8 @@ def run(stop, updates,book=False):
             level,events=analyze(days,now)
             if level is not None:levels[symbol]=level
             if book:updates.put(("checked",(day,symbol,dt.datetime.now(CN).isoformat(),int(level is not None))))
-            prior=sorted((d for d in days if d["date"]<day),key=lambda d:d["date"],reverse=True)[:2]
-            today=next((d for d in days if d["date"]==day),{})
-            def volumes(d):return {parts[0]:float(parts[2]) for parts in (line.split() for line in d.get("data",[]))}
-            history_volume=[volumes(d) for d in prior]
-            volume=volumes(today)
             for hm,kind,price in events:
-                metrics=None
-                if kind=="连续确认" and level:
-                    baseline=sum(v[hm] for v in history_volume)/2
-                    if baseline:metrics=(volume[hm]/baseline,price/level-1)
-                log(symbol,hm,kind,price,metrics)
+                log(symbol,hm,kind,price)
         last_round=None
         while not stop.is_set():
             now=dt.datetime.now(CN)

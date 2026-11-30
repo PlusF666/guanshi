@@ -2,10 +2,10 @@
 import datetime as dt
 import sqlite3
 from experiments import Experiments
-from paper import Account, live
+from paper import Account, live, entry_block
 from 全市场盯盘 import CN
 
-RULES={"连续确认":"现行 · 连续确认","分钟突破":"候选 · 首次突破"}
+RULES={"连续确认":"历史 · 连续确认","分钟突破":"历史 · 首次突破"}
 class Review:
     def __init__(self,root):
         self.db=sqlite3.connect(root/"观市每日复盘.sqlite3",timeout=5)
@@ -34,7 +34,7 @@ class Review:
         self.minute=(day,hm)
         with self.db:
             self.db.execute("INSERT INTO coverage VALUES(?,?,?) ON CONFLICT(day,hm) DO UPDATE SET quotes=max(quotes,excluded.quotes)",(day,hm,int(quotes)))
-    def signal(self,day,hm,sym,rule,found,new):
+    def signal(self,day,hm,sym,rule,found,new,*,compare=True):
         end=dt.datetime.strptime(day+hm,"%Y%m%d%H%M").replace(tzinfo=CN)+dt.timedelta(minutes=1)
         lag=(found-end).total_seconds()
         account=self.accounts[rule]
@@ -43,6 +43,7 @@ class Review:
             if self.db.execute("SELECT 1 FROM signals WHERE day=? AND hm=? AND sym=? AND rule=?",args).fetchone():return
             if not new:reason="旧记录：首次发现未知"
             elif not live(found) or lag>90 or lag<0:reason="盘后或超时发现"
+            elif not compare:reason="盘中发现"
             else:
                 s=account.state()
                 if s["position"]:reason="已有持仓"
@@ -67,13 +68,16 @@ class Review:
                 prev=self.db.execute("SELECT peak,drawdown FROM marks WHERE rule=? AND day<=? ORDER BY day DESC LIMIT 1",(rule,day)).fetchone() or (500000,0)
                 peak=max(eq,prev[0]);dd=max(prev[1],1-eq/peak)
                 self.db.execute("INSERT OR REPLACE INTO marks VALUES(?,?,?,?,?)",(day,rule,eq,peak,dd))
-    def primary_signal(self,account,args):
+    def primary_signal(self,account,args,quote):
         day,hm,sym,found=args
         key=(found.isoformat(),sym)
         state=account.state()
-        account.signal(*args)
-        pending=account.state()["pending"]
-        reason="候单" if pending and pending["time"]==key[0] else "已有持仓" if state["position"] else "已有候单" if state["pending"] else "未接受"
+        reason="已有持仓" if state["position"] else "已有候单" if state["pending"] else entry_block(quote,found)
+        if not reason and self.experiments.evidence(sym,found)[1]:
+            reason="近30日已知预亏公告"
+        if not reason:
+            account.signal(*args,filtered=True)
+            reason="候单" if account.state()["pending"] else "未接受"
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO account_actions VALUES(?,?,?,?)",(self.profile,*key,reason))
             self.db.execute("INSERT OR IGNORE INTO actual VALUES(?,?,?)",(*key,reason))

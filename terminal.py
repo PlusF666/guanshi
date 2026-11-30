@@ -329,7 +329,7 @@ class Terminal(W.QMainWindow):
         self.position.setWordWrap(True)
         al.addWidget(self.balance)
         al.addWidget(self.position)
-        rules=label("仅所选账户接收新交易。沪深主板单仓，连续确认后按后续卖一买入。次日起跌 3% 或涨 6% 触发退出，仍持仓则最早次日 14:50 按后续买一退出。佣金万五，最低 5 元，卖出另计万五。","muted")
+        rules=label("主策略 v2 · 沪深主板单仓。连续放量确认后，高开超过 3%、价差超过 0.20% 或已知预亏则跳过。按后续卖一模拟买入。次日起跌 3% 或涨 6% 触发退出，仍持仓则 14:50 起退出。佣金万五，最低 5 元，卖出另计万五。","muted")
         rules.setWordWrap(True)
         al.addWidget(rules)
         al.addWidget(label("成交明细","sectionTitle"))
@@ -359,7 +359,7 @@ class Terminal(W.QMainWindow):
         rl.addWidget(summary)
         self.experiment=label("","muted")
         self.experiment.setWordWrap(True)
-        self.experiment.setToolTip("首分钟突破与连续确认对照组各用 5000 元。费用、盘口和退出规则相同。按实际收到的报价计算截至所选日的累计值。")
+        self.experiment.setToolTip("按所选账户和首次发现日期统计入场决定。")
         rl.addWidget(self.experiment)
         review_heading=W.QHBoxLayout()
         review_heading.addWidget(label("信号明细","sectionTitle"))
@@ -494,7 +494,8 @@ class Terminal(W.QMainWindow):
         coverage,stats,rows=self.review.report(day,self.category.currentText())
         if self.category.currentText()=="本账户已成交":
             rows=[(stamp[11:16],sym,side,"—","—","—",f"{shares} 股 × {price/100:.2f}") for stamp,sym,side,shares,price in self.account.db.execute("SELECT stamp,symbol,side,shares,price FROM fills WHERE replace(substr(stamp,1,10),'-','')=? ORDER BY stamp DESC",(day,))]
-        self.experiment.setText(self.review.experiments.summary(day).replace("　|　","\n"))
+        decisions=self.review.db.execute("SELECT outcome,count(*) FROM account_actions WHERE profile=? AND substr(found,1,10)=? GROUP BY outcome ORDER BY count(*) DESC",(self.review.profile,self.reviewdate.date().toString("yyyy-MM-dd"))).fetchall()
+        self.experiment.setText("主账户决策　"+"　".join(f"{reason} {count} 次" for reason,count in decisions) if decisions else "当日暂无主账户决策")
         post,online,unknown=self.review.db.execute("""SELECT count(CASE WHEN substr(found,12,5)>='15:00' THEN 1 END),
         count(CASE WHEN substr(found,12,5)<'15:00' AND c.hm IS NOT NULL THEN 1 END),
         count(CASE WHEN substr(found,12,5)<'15:00' AND c.hm IS NULL THEN 1 END)
@@ -506,7 +507,7 @@ class Terminal(W.QMainWindow):
             f"{progress_text}　·　在线记录 {coverage[0]} 分钟　·　新鲜报价 {coverage[1]} 分钟\n"
             f"收盘后发现 {post} 条　·　其余延迟中，信号分钟在线 {online} 条、覆盖未知 {unknown} 条"
         )
-        self.summary.replace(stats);self.reviewrows.replace(rows)
+        self.summary.replace([row for row in stats if row[5]!="—"]);self.reviewrows.replace(rows)
     def tick(self):
         now=dt.datetime.now(market.CN)
         self.review.heartbeat(now)
@@ -525,17 +526,16 @@ class Terminal(W.QMainWindow):
                 changes=[q[1] for q in self.data.values() if q[3] and q[2].date()==dt.datetime.now(market.CN).date()]
                 for w,n in zip(self.nums,[len(self.data),sum(x>0 for x in changes),sum(x<0 for x in changes),sum(x==0 for x in changes)]):w.setText(f"{n:,}")
                 self.lowcodes=[s for s in self.order if 0<self.data[s][0]<=50]
-                self.review.primary_scan(self.account,self.data,dt.datetime.now(market.CN));self.review.scan(self.data,dt.datetime.now(market.CN),fresh);self.show_account()
+                self.review.primary_scan(self.account,self.data,dt.datetime.now(market.CN));self.review.heartbeat(dt.datetime.now(market.CN),bool(fresh));self.show_account()
                 self.refresh_cheap();self.refresh();self.display();self.inspector.update_quote()
                 self.status.setText(("行情中断或延迟 · " if market.session(now) and not fresh else "")+f"名录 {len(self.names):,}　·　当日成交 {current:,}　·　盘中90秒内报价 {fresh:,}　·　扫描 {elapsed:.1f} 秒　·　失败批次 {errors}")
             elif k=="review_progress":
                 with self.review.db:self.review.db.execute("INSERT OR REPLACE INTO progress VALUES(?,?,?,?)",v)
             elif k=="checked":
                 with self.review.db:self.review.db.execute("INSERT OR IGNORE INTO checks VALUES(?,?,?,?)",v)
-            elif k=="candidate":self.review.experiments.candidate(*v,self.data.get(v[2]))
-            elif k=="review_signal":self.review.signal(*v)
+            elif k=="review_signal":self.review.signal(*v,compare=False)
             elif k=="paper_signal":
-                if self.activated is None or v[-1]>=self.activated:self.review.primary_signal(self.account,v);self.show_account()
+                if self.activated is None or v[-1]>=self.activated:self.review.primary_signal(self.account,v,self.data.get(v[2]));self.show_account()
             elif k=="history":signals.extend((d,t,s,self.names.get(s,"—"),kind,f"{p:.2f}") for d,t,s,kind,p in v)
             elif k=="event":signals.append(tuple(map(str,v)))
             elif k=="progress":self.progress.setText(v)
