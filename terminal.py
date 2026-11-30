@@ -9,6 +9,8 @@ import 全市场盯盘 as market
 from paper import Account, fen, commission
 from review import Review
 from inspector import Inspector
+from industry import load_industries
+from replay import REPORT_NAME, update as update_replay
 
 UP, DOWN, MUTED = "#bc2338", "#127653", "#687180"
 STYLE = """
@@ -161,6 +163,11 @@ class Terminal(W.QMainWindow):
         self.setMinimumSize(1000,660)
         self.review=Review(market.ROOT)
         self.lastreview=0
+        self.adaptive_day=None
+        self.replay_day=None
+        self.replay_status=""
+        self.industry_attempt=None
+        self.industry_day=None
         self.init_accounts()
         self.bus=queue.Queue()
         self.stop=threading.Event()
@@ -329,7 +336,7 @@ class Terminal(W.QMainWindow):
         self.position.setWordWrap(True)
         al.addWidget(self.balance)
         al.addWidget(self.position)
-        rules=label("主策略 v2 · 沪深主板单仓。连续放量确认后，高开超过 3%、价差超过 0.20% 或已知预亏则跳过。按后续卖一模拟买入。次日起跌 3% 或涨 6% 触发退出，仍持仓则 14:50 起退出。佣金万五，最低 5 元，卖出另计万五。","muted")
+        rules=label("沪深主板单仓 · 根据前一工作日收盘上涨占比，在 20%、35%、50% 三档间调整入场仓位。连续放量确认后，高开超过 3%、价差超过 0.20% 或已知预亏则跳过。次日起跌 3% 或涨 6% 触发退出，仍持仓则 14:50 起退出。佣金万五，最低 5 元，卖出另计万五。","muted")
         rules.setWordWrap(True)
         al.addWidget(rules)
         al.addWidget(label("成交明细","sectionTitle"))
@@ -349,6 +356,12 @@ class Terminal(W.QMainWindow):
         self.category.addItems(["全部","本账户已成交","盘中未成交","盘后或超时"])
         datebar.addWidget(self.reviewdate)
         datebar.addWidget(self.category)
+        replay_button=W.QPushButton("逐日策略验证")
+        replay_button.clicked.connect(self.show_replay)
+        datebar.addWidget(replay_button)
+        evidence_button=W.QPushButton("执行证据")
+        evidence_button.clicked.connect(self.show_execution_audit)
+        datebar.addWidget(evidence_button)
         rl.addLayout(datebar)
         self.cover=label("","reviewOverview")
         self.cover.setWordWrap(True)
@@ -505,9 +518,77 @@ class Terminal(W.QMainWindow):
         self.cover.setWordWrap(True)
         self.cover.setText(
             f"{progress_text}　·　在线记录 {coverage[0]} 分钟　·　新鲜报价 {coverage[1]} 分钟\n"
-            f"收盘后发现 {post} 条　·　其余延迟中，信号分钟在线 {online} 条、覆盖未知 {unknown} 条"
+            f"收盘后发现 {post} 条　·　其余延迟中，信号分钟在线 {online} 条、覆盖未知 {unknown} 条\n"
+            f"{self.review.adaptive.describe(day)}"
         )
         self.summary.replace([row for row in stats if row[5]!="—"]);self.reviewrows.replace(rows)
+
+    def show_replay(self):
+        dialog=W.QDialog(self)
+        dialog.setWindowTitle("观市 · 逐日策略验证")
+        dialog.resize(900,650)
+        layout=W.QVBoxLayout(dialog)
+        status=label(self.replay_status,"muted")
+        status.setWordWrap(True)
+        if self.replay_status:
+            layout.addWidget(status)
+        document=W.QTextBrowser()
+        try:
+            document.setMarkdown((market.ROOT/REPORT_NAME).read_text(encoding="utf8"))
+        except OSError:
+            document.setPlainText("暂无验证报告。程序在收盘后取得历史行情时生成。")
+        layout.addWidget(document)
+        dialog.exec_()
+
+    def show_execution_audit(self):
+        dialog=W.QDialog(self)
+        dialog.setWindowTitle("观市 · 执行证据")
+        dialog.resize(980,660)
+        layout=W.QVBoxLayout(dialog)
+        document=W.QTextBrowser()
+        day=self.reviewdate.date().toString("yyyyMMdd")
+        document.setMarkdown(self.review.audit.day_markdown(day,self.active_id))
+        layout.addWidget(document)
+        dialog.exec_()
+
+    def refresh_industries(self,now):
+        if self.industry_day==now.date() or (
+                self.industry_attempt and (now-self.industry_attempt).total_seconds()<180):
+            return
+        if self.review.audit.restore_industries(now.strftime("%Y%m%d")):
+            self.industry_day=now.date()
+            return
+        self.industry_attempt=now
+        universe=tuple(self.names)
+
+        def load():
+            industries=load_industries()
+            relevant={s:industries[s] for s in universe if s in industries}
+            usable=len(relevant)*100>=len(universe)*60
+            for exchange in ("sh","sz"):
+                total=sum(s.startswith(exchange) for s in universe)
+                covered=sum(s.startswith(exchange) for s in relevant)
+                usable=usable and total>0 and covered*100>=total*40
+            if usable and not self.stop.is_set():
+                self.bus.put(("audit_industries",(relevant,dt.datetime.now(market.CN))))
+
+        threading.Thread(target=load,daemon=True,name="行业对照资料").start()
+
+    def refresh_replay(self,names,observed):
+        if self.stop.is_set() or self.replay_day==observed.date():
+            return
+        self.replay_day=observed.date()
+        self.replay_status="正在更新历史行情和逐日验证报告。"
+
+        def run():
+            try:
+                update_replay(market.ROOT,names,observed)
+                self.bus.put(("replay_status",""))
+            except (OSError,sqlite3.Error,ValueError) as exc:
+                self.bus.put(("replay_status",f"逐日验证更新未完成 · {exc}"))
+
+        threading.Thread(target=run,daemon=True,name="逐日策略验证").start()
+
     def tick(self):
         now=dt.datetime.now(market.CN)
         self.review.heartbeat(now)
@@ -521,19 +602,42 @@ class Terminal(W.QMainWindow):
             try:k,v=self.bus.get_nowait()
             except queue.Empty:break
             if k=="quotes":
-                self.names,self.data,current,fresh,errors,elapsed=v
+                self.names,self.data,current,fresh,errors,elapsed=v[:6]
                 self.order=sorted(self.data,key=lambda s:-self.data[s][1])
                 changes=[q[1] for q in self.data.values() if q[3] and q[2].date()==dt.datetime.now(market.CN).date()]
                 for w,n in zip(self.nums,[len(self.data),sum(x>0 for x in changes),sum(x<0 for x in changes),sum(x==0 for x in changes)]):w.setText(f"{n:,}")
                 self.lowcodes=[s for s in self.order if 0<self.data[s][0]<=50]
-                self.review.primary_scan(self.account,self.data,dt.datetime.now(market.CN));self.review.heartbeat(dt.datetime.now(market.CN),bool(fresh));self.show_account()
+                received=dt.datetime.now(market.CN)
+                observed=v[6] if len(v)>6 else received
+                self.review.audit.observe(self.data,observed,bool(fresh))
+                if len(self.names)>=1000 and received.weekday()<5 and dt.time(9,15)<=received.time()<dt.time(15):
+                    self.refresh_industries(received)
+                day=received.strftime("%Y%m%d")
+                if fresh and market.session(received) and self.adaptive_day!=day:
+                    self.review.adaptive.begin_session(day)
+                    self.adaptive_day=day
+                self.review.primary_scan(self.account,self.data,received);self.review.heartbeat(received,bool(fresh));self.show_account()
                 self.refresh_cheap();self.refresh();self.display();self.inspector.update_quote()
                 self.status.setText(("行情中断或延迟 · " if market.session(now) and not fresh else "")+f"名录 {len(self.names):,}　·　当日成交 {current:,}　·　盘中90秒内报价 {fresh:,}　·　扫描 {elapsed:.1f} 秒　·　失败批次 {errors}")
+            elif k=="market_close":
+                self.review.adaptive.observe_close(*v)
+                if v[-1].date()==now.date():
+                    self.refresh_replay(v[0],v[-1])
+                self.show_review()
+            elif k=="replay_status":
+                self.replay_status=v
             elif k=="review_progress":
                 with self.review.db:self.review.db.execute("INSERT OR REPLACE INTO progress VALUES(?,?,?,?)",v)
             elif k=="checked":
                 with self.review.db:self.review.db.execute("INSERT OR IGNORE INTO checks VALUES(?,?,?,?)",v)
+                self.review.audit.checked(*v)
             elif k=="review_signal":self.review.signal(*v,compare=False)
+            elif k=="audit_signal":
+                self.review.audit.record(*v,self.data,self.active_id)
+            elif k=="audit_industries":
+                self.review.audit.set_industries(*v)
+                self.industry_day=v[-1].date()
+            elif k=="audit_calendar":self.review.audit.confirm_session(*v)
             elif k=="paper_signal":
                 if self.activated is None or v[-1]>=self.activated:self.review.primary_signal(self.account,v,self.data.get(v[2]));self.show_account()
             elif k=="history":signals.extend((d,t,s,self.names.get(s,"—"),kind,f"{p:.2f}") for d,t,s,kind,p in v)

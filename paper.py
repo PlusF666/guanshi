@@ -43,7 +43,7 @@ class Account:
             self.db.execute("BEGIN IMMEDIATE")
             s=self.state()
             if fn(s):self.db.execute("UPDATE paper SET state=? WHERE id=1",(json.dumps(s,ensure_ascii=False),))
-    def signal(self,day,hm,symbol,found,*,filtered=False):
+    def signal(self,day,hm,symbol,found,*,filtered=False,allocation=None,allocation_source=None):
         if not main_board(symbol):return
         if not live(found) or day!=found.strftime("%Y%m%d"):return
         end=found.replace(hour=int(hm[:2]),minute=int(hm[2:]),second=0,microsecond=0)+dt.timedelta(minutes=1)
@@ -51,7 +51,14 @@ class Account:
         key=day+hm+symbol
         def stage(s):
             if s["position"] or s["pending"] or s["last"]==key:return False
-            s.update(last=key,pending=dict(side="买入",symbol=symbol,time=found.isoformat(),filtered=filtered,reason=hm+(" 量价确认与执行过滤 v2" if filtered else " 连续确认")),note="等待后续卖一报价")
+            reason = hm+(" 量价确认与执行过滤 v2" if filtered else " 连续确认")
+            order = dict(side="买入",symbol=symbol,time=found.isoformat(),filtered=filtered)
+            if allocation is not None:
+                order["allocation"] = allocation
+                basis = "收盘 "+allocation_source if allocation_source else "缺数据默认"
+                reason = f"{hm} 连续确认 · 仓位上限 {allocation}%（{basis}）"
+            order["reason"] = reason
+            s.update(last=key,pending=order,note="等待后续卖一报价")
             return True
         self.update(stage)
     def scan(self,quotes,now):
@@ -86,11 +93,17 @@ class Account:
                     return True
             price=fen(ask if buy else bid)
             if price<=0:return bool(pos)
-            qty=(min(s["cash"]//price,int(asks)*100)//100)*100 if buy else pos["shares"]
+            qty=pos["shares"] if not buy else 0
             if buy:
-                while qty and qty*price+commission(qty*price)>s["cash"]:qty-=100
+                # A pending buy is only allowed in an empty account, so cash is its equity.
+                budget=s["cash"]*order.get("allocation",100)//100
+                qty=(min(budget//price,int(asks)*100)//100)*100
+                while qty and qty*price+commission(qty*price)>budget:qty-=100
                 if qty<(200 if sym.startswith("sh688") else 100):
-                    if int(asks)>0:s.update(pending=None,note="可用资金或盘口数量不足");return True
+                    if int(asks)>0:
+                        note="仓位上限内不足一手" if order.get("allocation") and budget<100*price+commission(100*price) else "可用资金或盘口数量不足"
+                        s.update(pending=None,note=note)
+                        return True
                     return False
             elif bids*100<qty:return True
             gross=qty*price;fee=commission(gross)+(0 if buy else (gross+1000)//2000)

@@ -130,13 +130,15 @@ def run(stop, updates,book=False):
         above={}
         day=""
         reported=set()
-        def log(symbol,hm,kind,price):
+        def log(symbol,hm,kind,price,level=None):
             cur=db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,?,?)",(day,symbol,hm,kind,price))
             first_found=dt.datetime.now(CN)
             key=(symbol,hm,kind)
             if book and kind in ("分钟突破","连续确认") and key not in reported:
                 reported.add(key)
                 updates.put(("review_signal",(day,hm,symbol,kind,first_found,bool(cur.rowcount))))
+                if cur.rowcount:
+                    updates.put(("audit_signal",(day,hm,symbol,kind,first_found,price,level,data.get(symbol))))
             if book and cur.rowcount and kind=="连续确认":
                 found=first_found
                 if session(found):
@@ -149,11 +151,17 @@ def run(stop, updates,book=False):
             if level is not None:levels[symbol]=level
             if book:updates.put(("checked",(day,symbol,dt.datetime.now(CN).isoformat(),int(level is not None))))
             for hm,kind,price in events:
-                log(symbol,hm,kind,price)
+                log(symbol,hm,kind,price,level)
         last_round=None
+        close_review_day=None
+        calendar_day=None
+        calendar_attempt=None
+        calendar_job=None
         while not stop.is_set():
             now=dt.datetime.now(CN)
-            if last_round and not session(now) and last_round.date()==now.date() and (now.weekday()>=5 or last_round.hour>=15 or now.hour<9 or (11,31)<=(last_round.hour,last_round.minute)<(13,0) and now.hour<13):
+            after_close=now.weekday()<5 and now.time()>=dt.time(15,1)
+            needs_close=after_close and close_review_day!=now.date()
+            if last_round and not needs_close and not session(now) and last_round.date()==now.date() and (now.weekday()>=5 or last_round.hour>=15 or now.hour<9 or (11,31)<=(last_round.hour,last_round.minute)<(13,0) and now.hour<13):
                 stop.wait(5);continue
             start=time.monotonic()
             if now.strftime("%Y%m%d")!=day:
@@ -164,6 +172,10 @@ def run(stop, updates,book=False):
                 try:data.update(task.result())
                 except Exception:errors+=1
             last_round=now
+            if needs_close:
+                close_review_day=now.date()
+                if book:
+                    updates.put(("market_close",(names,data,dt.datetime.now(CN))))
             current={s:q for s,q in data.items() if q[2].date()==now.date() and q[3]>0}
             fresh=0
             for s,q in current.items():
@@ -176,7 +188,21 @@ def run(stop, updates,book=False):
                     if is_above and above.get(s) is False:
                         log(s,ts.strftime("%H%M%S"),"快照越过区间",price)
                     above[s]=is_above
-            updates.put(("quotes",(names,data,len(current),fresh,errors,time.monotonic()-start)))
+            observed=dt.datetime.now(CN)
+            updates.put(("quotes",(names,data,len(current),fresh,errors,time.monotonic()-start,observed)))
+            if calendar_job is not None and calendar_job.done():
+                try:
+                    dates={row["date"] for row in calendar_job.result() if row.get("data")}
+                    if day in dates and any(value<day for value in dates):
+                        updates.put(("audit_calendar",(day,max(value for value in dates if value<day))))
+                        calendar_day=day
+                except (OSError,ValueError,TypeError,KeyError,IndexError):
+                    pass
+                calendar_job=None
+            if book and fresh and calendar_day!=day and calendar_job is None and (
+                    calendar_attempt is None or (observed-calendar_attempt).total_seconds()>=180):
+                calendar_attempt=observed
+                calendar_job=pool.submit(minute_data,"sh000001")
             # 分时接口每请求只能读取一只，轮转全部当日有成交的证券。
             if not history:history.extend(sorted(current))
             if now.strftime("%H%M")>="0945":
@@ -189,7 +215,7 @@ def run(stop, updates,book=False):
                     except (OSError,ValueError,KeyError,TypeError,IndexError):continue
             db.commit()
             updates.put(("progress",f"已取得开盘区间 {len(levels)} 只 · 本次分时轮转待查 {len(history)} 只"))
-            if not session(now) and now.hour>=15:
+            if needs_close:
                 # 收盘后继续完成一轮历史信号核对，避免再次访问全市场报价。
                 history=deque(sorted(current));total=len(history);success=0
                 if book:updates.put(("review_progress",(day,total,0,0)))
@@ -298,7 +324,7 @@ def main():
             try:kind,val=messages.get_nowait()
             except queue.Empty:break
             if kind=="quotes":
-                names,data,current,fresh,errors,elapsed=val
+                names,data,current,fresh,errors,elapsed=val[:6]
                 latest={s:(names[s],q[0],q[1],q[2].strftime("%m-%d %H:%M:%S")) for s,q in sorted(data.items(),key=lambda kv:-kv[1][1])}
                 today=dt.datetime.now(CN).date()
                 changes=[q[1] for q in data.values() if q[2].date()==today and q[3]>0]

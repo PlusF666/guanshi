@@ -1,7 +1,9 @@
 ﻿"""Forward-only paired paper accounts and a durable daily review."""
 import datetime as dt
 import sqlite3
+from adaptive import AdaptivePolicy
 from experiments import Experiments
+from execution_audit import ExecutionAudit
 from paper import Account, live, entry_block
 from 全市场盯盘 import CN
 
@@ -25,6 +27,8 @@ class Review:
         CREATE TABLE IF NOT EXISTS account_actions(profile,found,sym,outcome,PRIMARY KEY(profile,found,sym));
         """)
         self.experiments=Experiments(root,self.db)
+        self.adaptive=AdaptivePolicy(self.db)
+        self.audit=ExecutionAudit(self.db)
         self.profile=1
         self.minute=None
     def heartbeat(self,now,quotes=False):
@@ -76,14 +80,19 @@ class Review:
         if not reason and self.experiments.evidence(sym,found)[1]:
             reason="近30日已知预亏公告"
         if not reason:
-            account.signal(*args,filtered=True)
+            cap, source = self.adaptive.begin_session(day)
+            account.signal(*args,filtered=True,allocation=cap,allocation_source=source)
             reason="候单" if account.state()["pending"] else "未接受"
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO account_actions VALUES(?,?,?,?)",(self.profile,*key,reason))
             self.db.execute("INSERT OR IGNORE INTO actual VALUES(?,?,?)",(*key,reason))
     def primary_scan(self,account,data,now):
-        pending=account.state()["pending"]
+        before=account.state()
+        pending=before["pending"]
+        self.audit.holding(self.profile,before["position"],data,now)
         account.scan(data,now)
+        if now.hour>=15:
+            self.audit.account_close(self.profile,account.state(),data,now)
         if pending and pending["side"]=="买入":
             state=account.state()
             if not state["pending"]:
