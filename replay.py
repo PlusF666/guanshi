@@ -1,11 +1,12 @@
 """Point-in-time walk-forward research for the opening-range strategy."""
 import argparse
 import datetime as dt
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from secrets import token_hex
 
-from paper import commission, fen
+from paper import Account, TRAILING, commission, fen
 from replay_data import load, market, previous_refresh, refresh, session_minutes
 
 MIN_TRAIN_DAYS = 10
@@ -27,7 +28,7 @@ class Rule:
 
 
 RULES = (
-    Rule("现行结构"),
+    Rule("旧固定退出基线"),
     Rule("累计量比大于1.5", volume=1.5),
     Rule("限制追价至0.6%", chase_bp=60),
     Rule("同刻优先高量比", strongest=True),
@@ -64,6 +65,16 @@ class Day:
     bought: str | None
     bought_price: int | None
     next_return: float | None = None
+    bought_shares: int = 0
+
+
+@dataclass(frozen=True)
+class ExitResult:
+    equity: int
+    drawdown: float
+    settled: bool
+    take_profit: bool
+    trimmed: bool
 
 
 class Replay:
@@ -151,6 +162,7 @@ class Replay:
             closed = 0
             purchased = None
             price_paid = None
+            bought_shares = 0
             for minute in self.minutes:
                 if pos:
                     bar = stocks.get(pos.symbol,{}).get(minute)
@@ -183,13 +195,14 @@ class Replay:
                                 cash -= cost
                                 pos = Position(signal.symbol,date,shares,price,fen(bar.close),rule.early_exit)
                                 purchased,price_paid = signal.symbol,price
+                                bought_shares = shares
                 candidates = self.signals[rule.volume][i].get(minute,[])
                 if pos is None and candidates:
                     signal = min(candidates,key=lambda item: (-item.volume_ratio,item.symbol)
                                  if rule.strongest else (0,item.symbol))
                     pending = minute,signal
             end_equity = cash+(pos.mark*pos.shares if pos else 0)
-            result = Day(date,rule,end_equity,closed,purchased,price_paid)
+            result = Day(date,rule,end_equity,closed,purchased,price_paid,bought_shares=bought_shares)
             if purchased and i+1<len(self.dates):
                 current = stocks[purchased].get(900)
                 after = self.data[self.dates[i+1]].get(purchased,{}).get(900)
@@ -254,6 +267,89 @@ def daily_rows(rows):
         yield f"|{day.date}|{day.rule.name}|{fill}|{actual if day.bought else '—'}|"
 
 
+def replay_exit(day, next_day, bars, initial, trailing):
+    """Use the paper account to compare exits from one fixed entry."""
+    account = Account(":memory:", initial)
+    with closing(account.db):
+        position = dict(symbol=day.bought, shares=day.bought_shares, price=day.bought_price,
+                        day=day.date, mark=day.bought_price, marked=day.date)
+        if trailing:
+            position.update(exit_policy=TRAILING, trail={})
+        account.update(lambda state: state.update(position=position, cash=0) or True)
+        equity = high = initial
+        drawdown = 0.
+        session_date = dt.date.fromisoformat(next_day)
+        for minute, bar in sorted(bars.items()):
+            now = dt.datetime.combine(session_date, dt.time(
+                minute // 60, minute % 60, tzinfo=market.CN))
+            # These are proxies from the completed bar. There is no upper-limit or order book.
+            bid = max(0, fen(bar.close) - 1) / 100
+            lots = int(bar.volume) // 100
+            quote = (bar.close, 0, now, bar.volume, bid, lots, bar.close, lots)
+            account.scan({day.bought: quote}, now)
+            state = account.state()
+            remaining = state["position"]
+            equity = state["cash"] + (remaining["mark"] * remaining["shares"] if remaining else 0)
+            high = max(high, equity)
+            drawdown = max(drawdown, 1 - equity / high)
+            if remaining is None:
+                break
+        reasons = {reason for (reason,) in account.db.execute("SELECT reason FROM fills")}
+        return ExitResult(equity, drawdown, remaining is None,
+                          "达到止盈" in reasons, "盈利 8% 分批止盈" in reasons)
+
+
+def paired_exits(replay, entries):
+    pairs = []
+    missing = 0
+    for index, entry in enumerate(entries):
+        if not entry.bought_shares:
+            continue
+        if index == len(entries) - 1:
+            missing += 1
+            continue
+        next_day = entries[index + 1].date
+        bars = replay.data[next_day].get(entry.bought, {})
+        if 900 not in bars or len(bars) * 100 < len(replay.minutes) * 95:
+            missing += 1
+            continue
+        gross = entry.bought_price * entry.bought_shares
+        initial = gross + commission(gross)
+        fixed = replay_exit(entry, next_day, bars, initial, False)
+        trailing = replay_exit(entry, next_day, bars, initial, True)
+        pairs.append((initial, fixed, trailing))
+    return pairs, missing
+
+
+def exit_section(replay, entries):
+    pairs, missing = paired_exits(replay, entries)
+    lines = [
+        "### 同一入场比较卖出规则",
+        "",
+        f"共同入场 {len(pairs)} 笔，另有 {missing} 笔待下一日或缺行情。"
+        "每笔只看下一交易日，两种规则使用相同买价、股数和分钟数据。",
+        "分时柱收盘价减一分钱近似买一，柱内成交量近似可成交数量上限。缺真实盘口和涨停价，"
+        "因此这里只检验分批及移动止盈，封板留仓需用随后采集的真实盘口验证。",
+        "未清仓按该日收盘估值，费后收益计入已发生费用。回撤列为各笔最大盘中估值回撤中的最大值。",
+    ]
+    if not pairs:
+        return lines
+    invested = sum(pair[0] for pair in pairs)
+    lines.extend(("", "|卖出规则|共同入场费后收益|最大单笔盘中回撤|已清仓|",
+                  "|---|---:|---:|---:|"))
+    for index, name in enumerate(("原固定止盈", "移动止盈 v3"), start=1):
+        outcomes = [pair[index] for pair in pairs]
+        net = sum(out.equity for out in outcomes) / invested - 1
+        lines.append(f"|{name}|{net:+.2%}|{max(out.drawdown for out in outcomes):.2%}|"
+                     f"{sum(out.settled for out in outcomes)}/{len(pairs)}|")
+    changed = sum(fixed.equity != trailing.equity for _, fixed, trailing in pairs)
+    hits = sum(fixed.take_profit for _, fixed, _ in pairs)
+    trimmed = sum(trailing.trimmed for _, _, trailing in pairs)
+    lines.extend(("", f"原规则因 +6% 止盈完成 {hits} 笔，新规则分批减仓 {trimmed} 笔，"
+                      f"两种规则的期末估值不同 {changed} 笔。"))
+    return lines
+
+
 def section(replay):
     dates = replay.dates
     if not dates:
@@ -267,19 +363,20 @@ def section(replay):
         "",
         "|验证方式|费后收益|收盘净值最大回撤|已卖出笔数|次日上涨命中/有标签|方向待验证或缺失|",
         "|---|---:|---:|---:|---:|---:|",
-        f"|全窗口现行结构（含预热，仅供诊断）|{summary(base)}|",
+        f"|全窗口旧固定退出基线（含预热，仅供诊断）|{summary(base)}|",
     ]
     if not eligible:
-        lines.extend(("",f"尚无日期达到滚动选参门槛（至少 {MIN_TRAIN_DAYS} 个覆盖合格的训练日，现行结构至少平仓 {MIN_SETTLED_TRADES} 笔）。"))
-        lines.extend(("",*daily_rows(base)))
+        lines.extend(("",f"尚无日期达到滚动选参门槛（至少 {MIN_TRAIN_DAYS} 个覆盖合格的训练日，固定退出基线至少平仓 {MIN_SETTLED_TRADES} 笔）。"))
+        lines.extend(("",*exit_section(replay, base), "", *daily_rows(base)))
         return lines
     first = eligible[0]
     rolling = replay.simulate(selected,first)
     fixed = replay.simulate([BASE]*len(dates),first)
-    lines.extend((f"|固定现行结构（共同验证窗口）|{summary(fixed)}|",
+    lines.extend((f"|旧固定退出基线（共同验证窗口）|{summary(fixed)}|",
                   f"|逐日选择规则（共同验证窗口）|{summary(rolling)}|", "",
                   f"共同验证窗口 {dates[first]} 至 {dates[-1]}，{len(rolling)} 日中有 {len(eligible)} 日满足选参门槛。",
-                  "如果某天不满足门槛，沿用现行结构参与该日验证。", "",
+                  "如果某天不满足门槛，沿用旧固定退出基线参与该日验证。", "",
+                  *exit_section(replay, base), "",
                   *daily_rows(rolling)))
     return lines
 

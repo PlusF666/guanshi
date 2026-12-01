@@ -2,6 +2,7 @@
 import concurrent.futures as cf
 import datetime as dt
 import json
+import math
 import queue
 import re
 import sqlite3
@@ -66,7 +67,14 @@ def quotes(symbols,book=False):
                     gap=(opening-prev)/prev if min(opening,prev)>0 else None
                 except (ValueError,OverflowError):
                     gap=None
-                quote+=(gap,)
+                # Tencent's quoted upper limit also covers nonstandard limit percentages.
+                try:
+                    limit_up = float(f[47])
+                    if not math.isfinite(limit_up) or limit_up <= 0:
+                        limit_up = None
+                except (IndexError, ValueError):
+                    limit_up = None
+                quote += (gap, limit_up)
             out[symbol]=quote
         except (IndexError,ValueError):
             continue

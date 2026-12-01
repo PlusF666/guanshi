@@ -4,6 +4,11 @@ import json
 import sqlite3
 from 全市场盯盘 import main_board
 from decimal import Decimal, ROUND_HALF_UP
+from typing import NamedTuple
+
+TRAILING = "移动止盈 v3"
+MIN_TRIM_FEN = 100_000
+LATE_EXIT = "尾盘退出"
 
 def fen(price):
     return int((Decimal(str(price))*100).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
@@ -28,6 +33,60 @@ def entry_block(quote, now):
         return "买卖价差超过0.20%"
     return ""
 
+class Exit(NamedTuple):
+    shares: int
+    reason: str
+    recheck: bool = False
+
+
+def trailing_line(cost, peak):
+    return max(cost * 103 // 100, peak * 975 // 1_000)
+
+
+def trailing_exit(position, quote):
+    """Decide on a new, fresh T+1 quote. All prices in this decision are in fen."""
+    last, _, stamp, _, bid, bids, ask, asks = quote[:8]
+    cost, shares = position["price"], position["shares"]
+    bid, last = fen(bid), fen(last)
+    bid = bid if bids > 0 and bid > 0 else 0
+    observed_price = bid or last
+    trail = position["trail"]
+    limit_up = quote[9] if len(quote) > 9 else None
+    at_seal = bool(limit_up and last == bid == fen(limit_up) and ask == 0 and asks == 0)
+    previous = trail.get("seal_time")
+    sealed = at_seal and previous is not None and (
+        0 < (stamp - dt.datetime.fromisoformat(previous)).total_seconds() <= 60
+    )
+    trail.update(sealed=sealed, seal_time=stamp.isoformat() if at_seal else None)
+
+    if observed_price * 100 <= cost * 97:
+        return Exit(shares, "成本下方 3% 止损")
+    peak = trail.get("peak", 0)
+    if bids * 100 >= shares and (peak or bid * 100 >= cost * 106):
+        peak = max(peak, bid)
+        trail["peak"] = peak
+    if peak and observed_price <= trailing_line(cost, peak):
+        return Exit(shares, "触发移动止盈")
+    if stamp.strftime("%H%M") >= "1450":
+        if sealed and peak:
+            return None
+        return Exit(shares, LATE_EXIT, recheck=True)
+    if not at_seal and not trail.get("trimmed") and shares >= 200:
+        trim = shares // 200 * 100
+        if (bid * 100 >= cost * 108 and bids * 100 >= trim
+                and bid * trim >= MIN_TRIM_FEN):
+            return Exit(trim, "盈利 8% 分批止盈", recheck=True)
+    return None
+
+
+def trailing_status(position):
+    trail = position["trail"]
+    peak = trail.get("peak", 0)
+    if peak:
+        prefix = "盘口封板 · " if trail["sealed"] else ""
+        return prefix + f"移动止盈线 {trailing_line(position['price'], peak) / 100:.2f}"
+    return "等待买一达到成本上方 6%"
+
 class Account:
     def __init__(self,path,capital=500000):
         if type(capital) is not int or capital<=0:raise ValueError("本金必须为正整数分")
@@ -43,7 +102,7 @@ class Account:
             self.db.execute("BEGIN IMMEDIATE")
             s=self.state()
             if fn(s):self.db.execute("UPDATE paper SET state=? WHERE id=1",(json.dumps(s,ensure_ascii=False),))
-    def signal(self,day,hm,symbol,found,*,filtered=False,allocation=None,allocation_source=None):
+    def signal(self,day,hm,symbol,found,*,filtered=False,allocation=None,allocation_source=None,exit_policy=None):
         if not main_board(symbol):return
         if not live(found) or day!=found.strftime("%Y%m%d"):return
         end=found.replace(hour=int(hm[:2]),minute=int(hm[2:]),second=0,microsecond=0)+dt.timedelta(minutes=1)
@@ -53,6 +112,8 @@ class Account:
             if s["position"] or s["pending"] or s["last"]==key:return False
             reason = hm+(" 量价确认与执行过滤 v2" if filtered else " 连续确认")
             order = dict(side="买入",symbol=symbol,time=found.isoformat(),filtered=filtered)
+            if exit_policy:
+                order["exit_policy"] = exit_policy
             if allocation is not None:
                 order["allocation"] = allocation
                 basis = "收盘 "+allocation_source if allocation_source else "缺数据默认"
@@ -76,9 +137,33 @@ class Account:
                 s.update(pending=None,note="买入候单超时");return True
             if not q:return False
             last,_,stamp,vol,bid,bids,ask,asks=q[:8]
-            if pos and stamp.isoformat()>=pos["marked"]:
-                pos.update(mark=fen(last),marked=stamp.isoformat())
+            stamp_iso = stamp.isoformat()
+            out_of_order = pos and stamp_iso < pos["marked"]
+            if pos and not out_of_order and stamp <= now:
+                pos.update(mark=fen(last),marked=stamp_iso)
             if not(live(now) and live(stamp) and vol and 0<=(now-stamp).total_seconds()<=60):return bool(pos)
+            if pos and pos.get("exit_policy") == TRAILING:
+                if out_of_order or stamp.date().isoformat() <= pos["day"]:
+                    return True
+                placed = dt.datetime.fromisoformat(order["time"]) if order else None
+                # An unfilled tail exit continues looking for a bid the next session.
+                if not order or (order.get("recheck") and
+                                 (order["reason"] != LATE_EXIT or placed.date() == stamp.date())):
+                    if placed and stamp <= placed:
+                        return True
+                    trail = pos["trail"]
+                    if stamp_iso <= trail.get("seen", ""):
+                        return True
+                    trail["seen"] = stamp_iso
+                    exit_order = trailing_exit(pos, q)
+                    if exit_order is None:
+                        s.update(pending=None,note=trailing_status(pos))
+                        return True
+                    if not order or order["reason"] != exit_order.reason:
+                        s.update(pending=dict(side="卖出",symbol=sym,time=now.isoformat(),
+                                              reason=exit_order.reason,shares=exit_order.shares,
+                                              recheck=exit_order.recheck),note=exit_order.reason)
+                        return True
             if pos and not order and stamp.date().isoformat()>pos["day"]:
                 change=fen(last)/pos["price"]-1
                 reason="回撤止损" if change<=-.03 else "达到止盈" if change>=.06 else "次日尾盘退出" if stamp.strftime("%H%M")>="1450" else ""
@@ -93,7 +178,7 @@ class Account:
                     return True
             price=fen(ask if buy else bid)
             if price<=0:return bool(pos)
-            qty=pos["shares"] if not buy else 0
+            qty=order.get("shares",pos["shares"]) if not buy else 0
             if buy:
                 # A pending buy is only allowed in an empty account, so cash is its equity.
                 budget=s["cash"]*order.get("allocation",100)//100
@@ -108,7 +193,16 @@ class Account:
             elif bids*100<qty:return True
             gross=qty*price;fee=commission(gross)+(0 if buy else (gross+1000)//2000)
             s["cash"]+=(-gross if buy else gross)-fee
-            s["position"]=dict(symbol=sym,shares=qty,price=price,day=stamp.date().isoformat(),mark=fen(last),marked=stamp.isoformat()) if buy else None
+            if buy:
+                s["position"] = dict(symbol=sym,shares=qty,price=price,day=stamp.date().isoformat(),
+                                     mark=fen(last),marked=stamp_iso)
+                if order.get("exit_policy") == TRAILING:
+                    s["position"].update(exit_policy=TRAILING,trail={})
+            elif qty < pos["shares"]:
+                pos["shares"] -= qty
+                pos["trail"]["trimmed"] = True
+            else:
+                s["position"] = None
             s.update(pending=None,note=order["reason"])
             self.db.execute("INSERT INTO fills(stamp,symbol,side,price,shares,fee,reason,detected) VALUES(?,?,?,?,?,?,?,?)",(stamp.isoformat(),sym,order["side"],price,qty,fee,order["reason"],order["time"]))
             return True

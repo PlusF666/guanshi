@@ -336,7 +336,7 @@ class Terminal(W.QMainWindow):
         self.position.setWordWrap(True)
         al.addWidget(self.balance)
         al.addWidget(self.position)
-        rules=label("沪深主板单仓 · 根据前一工作日收盘上涨占比，在 20%、35%、50% 三档间调整入场仓位。连续放量确认后，高开超过 3%、价差超过 0.20% 或已知预亏则跳过。次日起跌 3% 或涨 6% 触发退出，仍持仓则 14:50 起退出。佣金万五，最低 5 元，卖出另计万五。","muted")
+        rules=label("沪深主板单仓 · 收盘广度决定次日 20%、35%、50% 开仓上限。新买入次日起，跌 3% 触发止损，买一涨 6% 开启移动止盈。涨 8% 可按整手分批减仓，14:50 起按盘口判断退出或封板续持。佣金万五，最低 5 元，卖出另计万五。","muted")
         rules.setWordWrap(True)
         al.addWidget(rules)
         al.addWidget(label("成交明细","sectionTitle"))
@@ -447,7 +447,9 @@ class Terminal(W.QMainWindow):
     def show_account(self):
         s=self.account.state();pos=s["position"];mv=pos["mark"]*pos["shares"] if pos else 0
         self.balance.setText(f"总资产 {(s['cash']+mv)/100:,.2f} 元　　现金 {s['cash']/100:,.2f}　　盈亏 {(s['cash']+mv-s.get('capital',500000))/100:+,.2f}")
-        self.position.setText((f"{self.names.get(pos['symbol'], '简称待同步')}（{pos['symbol']}）　{pos['shares']} 股　买入 {pos['price']/100:.2f}　估值 {pos['mark']/100:.2f}" if pos else "空仓")+ "　·　"+(s['pending']['side']+"待撮合" if s['pending'] else s['note']))
+        pending = s["pending"]
+        status = f"{pending['side']}待撮合 · {pending['reason']}" if pending else s["note"]
+        self.position.setText((f"{self.names.get(pos['symbol'], '简称待同步')}（{pos['symbol']}）　{pos['shares']} 股　买入 {pos['price']/100:.2f}　估值 {pos['mark']/100:.2f}" if pos else "空仓")+ "　·　"+status)
         now=dt.datetime.now(market.CN)
         fills=self.account.db.execute("SELECT side,symbol FROM fills WHERE stamp>=? ORDER BY id",(now.date().isoformat(),)).fetchall()
         trades="、".join(f"{side}{sym[2:]}" for side,sym in fills[-3:]) or "暂无成交"

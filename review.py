@@ -4,7 +4,7 @@ import sqlite3
 from adaptive import AdaptivePolicy
 from experiments import Experiments
 from execution_audit import ExecutionAudit
-from paper import Account, live, entry_block
+from paper import Account, TRAILING, live, entry_block
 from 全市场盯盘 import CN
 
 RULES={"连续确认":"历史 · 连续确认","分钟突破":"历史 · 首次突破"}
@@ -81,7 +81,8 @@ class Review:
             reason="近30日已知预亏公告"
         if not reason:
             cap, source = self.adaptive.begin_session(day)
-            account.signal(*args,filtered=True,allocation=cap,allocation_source=source)
+            account.signal(*args,filtered=True,allocation=cap,allocation_source=source,
+                           exit_policy=TRAILING)
             reason="候单" if account.state()["pending"] else "未接受"
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO account_actions VALUES(?,?,?,?)",(self.profile,*key,reason))
