@@ -2,6 +2,7 @@
 import datetime as dt
 import json
 import sqlite3
+from carry import CarryLedger
 from 全市场盯盘 import main_board
 from decimal import Decimal, ROUND_HALF_UP
 from typing import NamedTuple
@@ -15,6 +16,12 @@ def fen(price):
 
 def commission(gross):
     return max(500,(gross+1000)//2000)
+
+def sell_fee(gross):
+    return commission(gross) + (gross + 1000) // 2000
+
+def sale_proceeds(gross):
+    return gross - sell_fee(gross) if gross else 0
 
 def live(t):
     return t.weekday()<5 and ("0930"<=t.strftime("%H%M")<"1130" or "1300"<=t.strftime("%H%M")<"1457")
@@ -95,6 +102,7 @@ class Account:
             self.db.execute("CREATE TABLE IF NOT EXISTS paper(id INTEGER PRIMARY KEY,state TEXT NOT NULL)")
             self.db.execute("CREATE TABLE IF NOT EXISTS fills(id INTEGER PRIMARY KEY,stamp TEXT,symbol TEXT,side TEXT,price INTEGER,shares INTEGER,fee INTEGER,reason TEXT,detected TEXT)")
             self.db.execute("INSERT OR IGNORE INTO paper VALUES(1,?)",(json.dumps(dict(capital=capital,cash=capital,position=None,pending=None,last='',note='等待盘中连续确认')),))
+        self.carry = CarryLedger(self.db)
     def state(self):
         return json.loads(self.db.execute("SELECT state FROM paper WHERE id=1").fetchone()[0])
     def update(self,fn):
@@ -122,7 +130,7 @@ class Account:
             s.update(last=key,pending=order,note="等待后续卖一报价")
             return True
         self.update(stage)
-    def scan(self,quotes,now):
+    def scan(self,quotes,now,*,market_context=None):
         def step(s):
             pos=s["position"];order=s["pending"]
             sym=(pos or order or {}).get("symbol")
@@ -141,22 +149,28 @@ class Account:
             out_of_order = pos and stamp_iso < pos["marked"]
             if pos and not out_of_order and stamp <= now:
                 pos.update(mark=fen(last),marked=stamp_iso)
-            if not(live(now) and live(stamp) and vol and 0<=(now-stamp).total_seconds()<=60):return bool(pos)
+            if not(live(now) and live(stamp) and 0<=(now-stamp).total_seconds()<=60):return bool(pos)
+            if pos and not out_of_order and "carry" in pos.get("trail", {}):
+                self.carry.observe(pos,q,now,fen(bid),sale_proceeds)
+            if not vol:return bool(pos)
             if pos and pos.get("exit_policy") == TRAILING:
                 if out_of_order or stamp.date().isoformat() <= pos["day"]:
                     return True
+                trail = pos["trail"]
                 placed = dt.datetime.fromisoformat(order["time"]) if order else None
                 # An unfilled tail exit continues looking for a bid the next session.
                 if not order or (order.get("recheck") and
                                  (order["reason"] != LATE_EXIT or placed.date() == stamp.date())):
                     if placed and stamp <= placed:
                         return True
-                    trail = pos["trail"]
                     if stamp_iso <= trail.get("seen", ""):
                         return True
                     trail["seen"] = stamp_iso
                     exit_order = trailing_exit(pos, q)
                     if exit_order is None:
+                        if "carry" not in trail and stamp.strftime("%H%M") >= "1450":
+                            context = market_context(sym) if market_context else {}
+                            self.carry.hold(pos,q,now,context,sale_proceeds(pos["mark"]*pos["shares"]))
                         s.update(pending=None,note=trailing_status(pos))
                         return True
                     if not order or order["reason"] != exit_order.reason:
@@ -191,8 +205,11 @@ class Account:
                         return True
                     return False
             elif bids*100<qty:return True
-            gross=qty*price;fee=commission(gross)+(0 if buy else (gross+1000)//2000)
+            gross=qty*price;fee=commission(gross) if buy else sell_fee(gross)
             s["cash"]+=(-gross if buy else gross)-fee
+            if not buy and "carry" in pos.get("trail", {}):
+                remaining_net = sale_proceeds(pos["mark"] * (pos["shares"] - qty))
+                self.carry.sold(pos,stamp_iso,qty,gross,fee,remaining_net)
             if buy:
                 s["position"] = dict(symbol=sym,shares=qty,price=price,day=stamp.date().isoformat(),
                                      mark=fen(last),marked=stamp_iso)

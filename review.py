@@ -1,9 +1,11 @@
 ﻿"""Forward-only paired paper accounts and a durable daily review."""
 import datetime as dt
 import sqlite3
+from math import isfinite
 from adaptive import AdaptivePolicy
+from carry import pulse, save_board_close
 from experiments import Experiments
-from execution_audit import ExecutionAudit
+from execution_audit import ExecutionAudit, fresh
 from paper import Account, TRAILING, live, entry_block
 from 全市场盯盘 import CN
 
@@ -25,6 +27,8 @@ class Review:
         CREATE TABLE IF NOT EXISTS checks(day,sym,stamp,ok,PRIMARY KEY(day,sym,stamp));
         CREATE INDEX IF NOT EXISTS signal_lookup ON signals(day,sym,hm);
         CREATE TABLE IF NOT EXISTS account_actions(profile,found,sym,outcome,PRIMARY KEY(profile,found,sym));
+        CREATE TABLE IF NOT EXISTS carry_board_close(
+          day TEXT PRIMARY KEY, observed TEXT NOT NULL, symbols TEXT NOT NULL, coverage TEXT NOT NULL);
         """)
         self.experiments=Experiments(root,self.db)
         self.adaptive=AdaptivePolicy(self.db)
@@ -87,11 +91,24 @@ class Review:
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO account_actions VALUES(?,?,?,?)",(self.profile,*key,reason))
             self.db.execute("INSERT OR IGNORE INTO actual VALUES(?,?,?)",(*key,reason))
-    def primary_scan(self,account,data,now):
+    def market_close(self,names,data,now):
+        self.adaptive.observe_close(names,data,now)
+        save_board_close(self.db,names,data,now)
+
+    def carry_context(self,names,data,now,symbol):
+        changes = {s: q[1] for s, q in data.items() if s in names and fresh(q, now) and isfinite(q[1])}
+        seen = self.audit.industry_seen
+        industry = self.audit.industries.get(symbol) if seen and seen.date() == now.date() and seen <= now else None
+        context = pulse(self.db, names, changes, symbol, now, industry, self.audit.members.get(industry, ()))
+        if industry:
+            context["industry_seen"] = seen.isoformat()
+        return context
+
+    def primary_scan(self,account,data,now,names=None):
         before=account.state()
         pending=before["pending"]
         self.audit.holding(self.profile,before["position"],data,now)
-        account.scan(data,now)
+        account.scan(data,now,market_context=lambda symbol:self.carry_context(names or {},data,now,symbol))
         if now.hour>=15:
             self.audit.account_close(self.profile,account.state(),data,now)
         if pending and pending["side"]=="买入":

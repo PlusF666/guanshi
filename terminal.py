@@ -362,6 +362,9 @@ class Terminal(W.QMainWindow):
         evidence_button=W.QPushButton("执行证据")
         evidence_button.clicked.connect(self.show_execution_audit)
         datebar.addWidget(evidence_button)
+        carry_button=W.QPushButton("封板续持")
+        carry_button.clicked.connect(self.show_carry_review)
+        datebar.addWidget(carry_button)
         rl.addLayout(datebar)
         self.cover=label("","reviewOverview")
         self.cover.setWordWrap(True)
@@ -553,6 +556,18 @@ class Terminal(W.QMainWindow):
         layout.addWidget(document)
         dialog.exec_()
 
+    def show_carry_review(self):
+        from carry import report
+        dialog=W.QDialog(self)
+        dialog.setWindowTitle("观市 · 封板续持")
+        dialog.resize(1100,680)
+        layout=W.QVBoxLayout(dialog)
+        document=W.QTextBrowser()
+        day=self.reviewdate.date().toString("yyyyMMdd")
+        document.setMarkdown(report(self.account.db,self.review.db,day,dt.datetime.now(market.CN)))
+        layout.addWidget(document)
+        dialog.exec_()
+
     def refresh_industries(self,now):
         if self.industry_day==now.date() or (
                 self.industry_attempt and (now-self.industry_attempt).total_seconds()<180):
@@ -618,11 +633,11 @@ class Terminal(W.QMainWindow):
                 if fresh and market.session(received) and self.adaptive_day!=day:
                     self.review.adaptive.begin_session(day)
                     self.adaptive_day=day
-                self.review.primary_scan(self.account,self.data,received);self.review.heartbeat(received,bool(fresh));self.show_account()
+                self.review.primary_scan(self.account,self.data,received,self.names);self.review.heartbeat(received,bool(fresh));self.show_account()
                 self.refresh_cheap();self.refresh();self.display();self.inspector.update_quote()
                 self.status.setText(("行情中断或延迟 · " if market.session(now) and not fresh else "")+f"名录 {len(self.names):,}　·　当日成交 {current:,}　·　盘中90秒内报价 {fresh:,}　·　扫描 {elapsed:.1f} 秒　·　失败批次 {errors}")
             elif k=="market_close":
-                self.review.adaptive.observe_close(*v)
+                self.review.market_close(*v)
                 if v[-1].date()==now.date():
                     self.refresh_replay(v[0],v[-1])
                 self.show_review()
@@ -639,7 +654,7 @@ class Terminal(W.QMainWindow):
             elif k=="audit_industries":
                 self.review.audit.set_industries(*v)
                 self.industry_day=v[-1].date()
-            elif k=="audit_calendar":self.review.audit.confirm_session(*v)
+            elif k=="audit_calendar":self.review.audit.confirm_sessions(v)
             elif k=="paper_signal":
                 if self.activated is None or v[-1]>=self.activated:self.review.primary_signal(self.account,v,self.data.get(v[2]));self.show_account()
             elif k=="history":signals.extend((d,t,s,self.names.get(s,"—"),kind,f"{p:.2f}") for d,t,s,kind,p in v)

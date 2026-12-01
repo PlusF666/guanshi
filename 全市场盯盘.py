@@ -80,6 +80,11 @@ def quotes(symbols,book=False):
             continue
     return out
 
+def book_snapshot(quote):
+    if not quote:
+        return None
+    return json.dumps((quote[2].isoformat(), *quote[:2], *quote[3:]), ensure_ascii=False)
+
 def session(now):
     hm=now.strftime("%H%M")
     return now.weekday()<5 and ("0930"<=hm<="1130" or "1300"<=hm<="1500")
@@ -167,6 +172,17 @@ def run(stop, updates,book=False):
         calendar_job=None
         while not stop.is_set():
             now=dt.datetime.now(CN)
+            if calendar_job is not None and calendar_job.done():
+                try:
+                    dates = sorted({row["date"] for row in calendar_job.result() if row.get("data")})
+                    if len(dates) >= 2:
+                        updates.put(("audit_calendar", dates))
+                    today = now.strftime("%Y%m%d")
+                    if today in dates:
+                        calendar_day = today
+                except (OSError,ValueError,TypeError,KeyError,IndexError):
+                    pass
+                calendar_job=None
             after_close=now.weekday()<5 and now.time()>=dt.time(15,1)
             needs_close=after_close and close_review_day!=now.date()
             if last_round and not needs_close and not session(now) and last_round.date()==now.date() and (now.weekday()>=5 or last_round.hour>=15 or now.hour<9 or (11,31)<=(last_round.hour,last_round.minute)<(13,0) and now.hour<13):
@@ -198,16 +214,7 @@ def run(stop, updates,book=False):
                     above[s]=is_above
             observed=dt.datetime.now(CN)
             updates.put(("quotes",(names,data,len(current),fresh,errors,time.monotonic()-start,observed)))
-            if calendar_job is not None and calendar_job.done():
-                try:
-                    dates={row["date"] for row in calendar_job.result() if row.get("data")}
-                    if day in dates and any(value<day for value in dates):
-                        updates.put(("audit_calendar",(day,max(value for value in dates if value<day))))
-                        calendar_day=day
-                except (OSError,ValueError,TypeError,KeyError,IndexError):
-                    pass
-                calendar_job=None
-            if book and fresh and calendar_day!=day and calendar_job is None and (
+            if book and (fresh or (needs_close and current)) and calendar_day!=day and calendar_job is None and (
                     calendar_attempt is None or (observed-calendar_attempt).total_seconds()>=180):
                 calendar_attempt=observed
                 calendar_job=pool.submit(minute_data,"sh000001")

@@ -6,6 +6,7 @@ from math import log
 from audit_metrics import format_summary, required_shares, summarize
 from industry import INDUSTRY_SOURCE
 from paper import entry_block, fen, live
+from 全市场盯盘 import book_snapshot as snapshot
 
 KINDS = ("分钟突破", "连续确认")
 ENTRY_WINDOW = 90
@@ -15,12 +16,6 @@ PAIR_MAX_SECONDS = 30
 def fresh(quote, now):
     return (quote and len(quote)>=8 and quote[3]>0 and live(now) and live(quote[2])
             and quote[2].date()==now.date() and 0<=(now-quote[2]).total_seconds()<=60)
-
-
-def snapshot(quote):
-    if not quote:
-        return None
-    return json.dumps((quote[2].isoformat(),*quote[:2],*quote[3:]),ensure_ascii=False)
 
 
 def buyable(quote, now):
@@ -168,9 +163,13 @@ class ExecutionAudit:
     def confirm_session(self,day,previous):
         if not previous or previous>=day:
             return
+        self.confirm_sessions((previous,day))
+
+    def confirm_sessions(self,dates):
         with self.db:
-            self.db.execute("""INSERT INTO audit_session(day,previous_day) VALUES(?,?)
-                ON CONFLICT(day) DO UPDATE SET previous_day=excluded.previous_day""",(day,previous))
+            self.db.executemany("""INSERT INTO audit_session(day,previous_day) VALUES(?,?)
+                ON CONFLICT(day) DO UPDATE SET previous_day=excluded.previous_day""",
+                zip(dates[1:], dates[:-1]))
 
     def observe(self,quotes,now,has_fresh):
         day=now.strftime("%Y%m%d")
