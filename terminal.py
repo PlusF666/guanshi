@@ -336,7 +336,7 @@ class Terminal(W.QMainWindow):
         self.position.setWordWrap(True)
         al.addWidget(self.balance)
         al.addWidget(self.position)
-        rules=label("沪深主板单仓 · 收盘广度决定次日 20%、35%、50% 开仓上限。新买入次日起，跌 3% 触发止损，买一涨 6% 开启移动止盈。涨 8% 可按整手分批减仓，14:50 起按盘口判断退出或封板续持。佣金万五，最低 5 元，卖出另计万五。","muted")
+        rules=label("沪深主板单仓 · 同轮同分钟信号中优先靠近突破位，按盘口和仓位上限筛选。次日起跌 3% 触发止损，买一涨 6% 开启移动止盈，涨 8% 可按整手分批减仓，14:50 起检查退出或封板续持。佣金万五，最低 5 元，卖出另计万五。","muted")
         rules.setWordWrap(True)
         al.addWidget(rules)
         al.addWidget(label("成交明细","sectionTitle"))
@@ -524,6 +524,7 @@ class Terminal(W.QMainWindow):
         self.cover.setText(
             f"{progress_text}　·　在线记录 {coverage[0]} 分钟　·　新鲜报价 {coverage[1]} 分钟\n"
             f"收盘后发现 {post} 条　·　其余延迟中，信号分钟在线 {online} 条、覆盖未知 {unknown} 条\n"
+            f"{self.review.discovery(day)}\n"
             f"{self.review.adaptive.describe(day)}"
         )
         self.summary.replace([row for row in stats if row[5]!="—"]);self.reviewrows.replace(rows)
@@ -655,6 +656,11 @@ class Terminal(W.QMainWindow):
                 self.review.audit.set_industries(*v)
                 self.industry_day=v[-1].date()
             elif k=="audit_calendar":self.review.audit.confirm_sessions(v)
+            elif k=="paper_signals":
+                choices=[candidate for candidate in v if self.activated is None or candidate.found>=self.activated]
+                if choices:
+                    self.review.primary_signals(self.account,choices,self.data,dt.datetime.now(market.CN))
+                    self.show_account()
             elif k=="paper_signal":
                 if self.activated is None or v[-1]>=self.activated:self.review.primary_signal(self.account,v,self.data.get(v[2]));self.show_account()
             elif k=="history":signals.extend((d,t,s,self.names.get(s,"—"),kind,f"{p:.2f}") for d,t,s,kind,p in v)

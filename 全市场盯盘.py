@@ -10,7 +10,9 @@ import sys
 import threading
 import time
 from collections import deque
+from contextlib import closing
 from pathlib import Path
+from typing import NamedTuple
 from urllib.request import Request, urlopen
 
 CN = dt.timezone(dt.timedelta(hours=8))
@@ -19,6 +21,22 @@ LIST_URL = "https://www.cninfo.com.cn/new/data/szse_stock.json"
 QUOTE_URL = "https://qt.gtimg.cn/q="
 MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/day/query?code="
 BATCH = 120
+MINUTE_BATCH = 12
+PRIORITY_SLOTS = 4
+SIGNAL_WINDOW = 90
+
+
+class PaperCandidate(NamedTuple):
+    day: str
+    minute: str
+    symbol: str
+    found: dt.datetime
+    price: float
+    upper: float
+
+
+def confirmation_end(day, minute):
+    return dt.datetime.strptime(day + minute, "%Y%m%d%H%M").replace(tzinfo=CN) + dt.timedelta(minutes=1)
 
 def read(url):
     req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -132,8 +150,64 @@ def analyze(days, stamp):
         previous=minute
     return high,events
 
+
+class MinuteSchedule:
+    """Revisit near-breakouts without taking all the slots from the full-market sweep."""
+    def __init__(self):
+        self.opening = {}
+        self.previous = {}
+        self.attempted = {}
+        self.waiting = deque()
+
+    def take(self, quotes, levels, now):
+        priority = []
+        live_round = session(now) and now.strftime("%H%M") not in ("1130", "1500")
+        minute = now.replace(second=0, microsecond=0)
+        for symbol, q in quotes.items():
+            price, change, stamp = q[:3]
+            if not (0 <= (now-stamp).total_seconds() <= 60 and stamp.date() == now.date()):
+                continue
+            moment = stamp.strftime("%H%M")
+            previous = self.previous.get(symbol)
+            if previous is None or stamp > previous[0]:
+                self.previous[symbol] = (stamp, price)
+            if "0930" <= moment < "0945":
+                self.opening[symbol] = max(price, self.opening.get(symbol, 0))
+            tried = self.attempted.get(symbol)
+            if not live_round or moment < "0945" or tried == minute:
+                continue
+            reference = levels.get(symbol) or self.opening.get(symbol)
+            if reference:
+                distance = (price-reference)/reference
+                crossed = bool(previous and previous[1] < reference <= price)
+                if crossed or -.005 <= distance <= .015:
+                    priority.append((0 if crossed else 1, tried or minute-dt.timedelta(days=1),
+                                     abs(distance), symbol))
+            elif len(q) > 8 and q[8] is not None and q[8] > -1:
+                since_open = (1 + change/100) / (1 + q[8]) - 1
+                rising = (price/previous[1]-1) if previous and previous[1] > 0 else 0.
+                if since_open >= .01 or rising >= .003:
+                    priority.append((2, tried or minute-dt.timedelta(days=1),
+                                     -max(since_open, rising), symbol))
+        if now.strftime("%H%M") < "0945":
+            return []
+        if not self.waiting:
+            self.waiting.extend(sorted(quotes))
+        fast = [row[-1] for row in sorted(priority)[:PRIORITY_SLOTS]]
+        if fast:
+            chosen = set(fast)
+            self.waiting = deque(s for s in self.waiting if s not in chosen)
+        work = [(s, "优先复核") for s in fast]
+        while self.waiting and len(work) < MINUTE_BATCH:
+            symbol = self.waiting.popleft()
+            if symbol in quotes:
+                work.append((symbol,"常规轮转"))
+        self.attempted.update((s,minute) for s,_ in work)
+        return work
+
+
 def run(stop, updates,book=False):
-    with sqlite3.connect(ROOT/"全市场盯盘记录.sqlite3") as db, cf.ThreadPoolExecutor(max_workers=5) as pool:
+    with closing(sqlite3.connect(ROOT/"全市场盯盘记录.sqlite3")) as db, cf.ThreadPoolExecutor(max_workers=5) as pool:
         db.execute("CREATE TABLE IF NOT EXISTS events(day TEXT, symbol TEXT, hm TEXT, kind TEXT, price REAL, PRIMARY KEY(day,symbol,hm,kind))")
         names=universe()
         symbols=sorted(names)
@@ -141,30 +215,29 @@ def run(stop, updates,book=False):
         history=deque()
         levels={}
         above={}
+        schedule=MinuteSchedule()
         day=""
         reported=set()
-        def log(symbol,hm,kind,price,level=None):
+        def log(symbol,hm,kind,price,level=None,source=None,candidates=None):
             cur=db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,?,?)",(day,symbol,hm,kind,price))
             first_found=dt.datetime.now(CN)
             key=(symbol,hm,kind)
             if book and kind in ("分钟突破","连续确认") and key not in reported:
                 reported.add(key)
-                updates.put(("review_signal",(day,hm,symbol,kind,first_found,bool(cur.rowcount))))
+                updates.put(("review_signal",(day,hm,symbol,kind,first_found,bool(cur.rowcount),source)))
                 if cur.rowcount:
                     updates.put(("audit_signal",(day,hm,symbol,kind,first_found,price,level,data.get(symbol))))
-            if book and cur.rowcount and kind=="连续确认":
-                found=first_found
-                if session(found):
-                    end=found.replace(hour=int(hm[:2]),minute=int(hm[2:]),second=0,microsecond=0)+dt.timedelta(minutes=1)
-                    if 0<=(found-end).total_seconds()<=90:updates.put(("paper_signal",(day,hm,symbol,found)))
+            if book and cur.rowcount and kind=="连续确认" and candidates is not None and session(first_found):
+                if 0 <= (first_found-confirmation_end(day,hm)).total_seconds() <= SIGNAL_WINDOW:
+                    candidates.append(PaperCandidate(day,hm,symbol,first_found,price,level))
             if cur.rowcount:
                 updates.put(("event",(day,hm,symbol,names[symbol],kind,price)))
-        def inspect(symbol,days,now):
+        def inspect(symbol,days,now,source,candidates=None):
             level,events=analyze(days,now)
             if level is not None:levels[symbol]=level
             if book:updates.put(("checked",(day,symbol,dt.datetime.now(CN).isoformat(),int(level is not None))))
             for hm,kind,price in events:
-                log(symbol,hm,kind,price,level)
+                log(symbol,hm,kind,price,level,source,candidates)
         last_round=None
         close_review_day=None
         calendar_day=None
@@ -190,6 +263,7 @@ def run(stop, updates,book=False):
             start=time.monotonic()
             if now.strftime("%Y%m%d")!=day:
                 day=now.strftime("%Y%m%d");reported.clear();history.clear();levels.clear();above.clear()
+                schedule=MinuteSchedule()
             data={}
             errors=0
             for task in cf.as_completed([pool.submit(quotes,b,book) for b in batches]):
@@ -218,27 +292,35 @@ def run(stop, updates,book=False):
                     calendar_attempt is None or (observed-calendar_attempt).total_seconds()>=180):
                 calendar_attempt=observed
                 calendar_job=pool.submit(minute_data,"sh000001")
-            # 分时接口每请求只能读取一只，轮转全部当日有成交的证券。
-            if not history:history.extend(sorted(current))
-            if now.strftime("%H%M")>="0945":
-                block=[history.popleft() for _ in range(min(12,len(history)))]
-                jobs={pool.submit(minute_data,s):s for s in block}
+            # 分时接口每请求只能读取一只，为报价临近突破的股票预留复核名额。
+            block = schedule.take(current,levels,observed) if book else []
+            if not book and observed.strftime("%H%M") >= "0945":
+                if not history:
+                    history.extend(sorted(current))
+                block = [(history.popleft(),"常规轮转") for _ in range(min(MINUTE_BATCH,len(history)))]
+            if block and not needs_close:
+                candidates=[]
+                jobs={pool.submit(minute_data,s):(s,source) for s,source in block}
                 for task in cf.as_completed(jobs):
-                    s=jobs[task]
+                    s,source=jobs[task]
                     try:
-                        inspect(s,task.result(),now)
+                        inspect(s,task.result(),dt.datetime.now(CN),source,candidates)
                     except (OSError,ValueError,KeyError,TypeError,IndexError):continue
+                if candidates:
+                    updates.put(("paper_signals",tuple(candidates)))
             db.commit()
-            updates.put(("progress",f"已取得开盘区间 {len(levels)} 只 · 本次分时轮转待查 {len(history)} 只"))
+            waiting=len(schedule.waiting) if book else len(history)
+            priority=sum(source=="优先复核" for _,source in block)
+            updates.put(("progress",f"已取得开盘区间 {len(levels)} 只 · 优先复核 {priority} 只 · 分时轮转待查 {waiting} 只"))
             if needs_close:
                 # 收盘后继续完成一轮历史信号核对，避免再次访问全市场报价。
                 history=deque(sorted(current));total=len(history);success=0
                 if book:updates.put(("review_progress",(day,total,0,0)))
                 while history and not stop.is_set():
-                    block=[history.popleft() for _ in range(min(12,len(history)))]
+                    block=[history.popleft() for _ in range(min(MINUTE_BATCH,len(history)))]
                     for s,task in [(s,pool.submit(minute_data,s)) for s in block]:
                         try:
-                            inspect(s,task.result(),now);success+=1
+                            inspect(s,task.result(),now,"收盘补查");success+=1
                         except (OSError,ValueError,KeyError,IndexError,TypeError):continue
                     db.commit()
                     if book:updates.put(("review_progress",(day,total,total-len(history),success)))

@@ -1,13 +1,12 @@
 ﻿"""Forward-only paired paper accounts and a durable daily review."""
-import datetime as dt
 import sqlite3
 from math import isfinite
 from adaptive import AdaptivePolicy
 from carry import pulse, save_board_close
 from experiments import Experiments
 from execution_audit import ExecutionAudit, fresh
-from paper import Account, TRAILING, live, entry_block
-from 全市场盯盘 import CN
+from paper import Account, TRAILING, buy_shares, commission, entry_block, fen, live
+from 全市场盯盘 import SIGNAL_WINDOW, confirmation_end
 
 RULES={"连续确认":"历史 · 连续确认","分钟突破":"历史 · 首次突破"}
 class Review:
@@ -27,6 +26,8 @@ class Review:
         CREATE TABLE IF NOT EXISTS checks(day,sym,stamp,ok,PRIMARY KEY(day,sym,stamp));
         CREATE INDEX IF NOT EXISTS signal_lookup ON signals(day,sym,hm);
         CREATE TABLE IF NOT EXISTS account_actions(profile,found,sym,outcome,PRIMARY KEY(profile,found,sym));
+        CREATE TABLE IF NOT EXISTS signal_scan(day TEXT,hm TEXT,sym TEXT,source TEXT,
+          PRIMARY KEY(day,hm,sym));
         CREATE TABLE IF NOT EXISTS carry_board_close(
           day TEXT PRIMARY KEY, observed TEXT NOT NULL, symbols TEXT NOT NULL, coverage TEXT NOT NULL);
         """)
@@ -42,15 +43,15 @@ class Review:
         self.minute=(day,hm)
         with self.db:
             self.db.execute("INSERT INTO coverage VALUES(?,?,?) ON CONFLICT(day,hm) DO UPDATE SET quotes=max(quotes,excluded.quotes)",(day,hm,int(quotes)))
-    def signal(self,day,hm,sym,rule,found,new,*,compare=True):
-        end=dt.datetime.strptime(day+hm,"%Y%m%d%H%M").replace(tzinfo=CN)+dt.timedelta(minutes=1)
+    def signal(self,day,hm,sym,rule,found,new,source=None,*,compare=True):
+        end=confirmation_end(day,hm)
         lag=(found-end).total_seconds()
         account=self.accounts[rule]
         with self.db:
             args=(day,hm,sym,rule)
             if self.db.execute("SELECT 1 FROM signals WHERE day=? AND hm=? AND sym=? AND rule=?",args).fetchone():return
             if not new:reason="旧记录：首次发现未知"
-            elif not live(found) or lag>90 or lag<0:reason="盘后或超时发现"
+            elif not live(found) or lag>SIGNAL_WINDOW or lag<0:reason="盘后或超时发现"
             elif not compare:reason="盘中发现"
             else:
                 s=account.state()
@@ -60,6 +61,21 @@ class Review:
                     account.signal(day,hm,sym,found)
                     reason="候单" if account.state()["pending"] else "未接受"
             self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?)",(*args,found.isoformat() if new else None,lag if new else None,reason))
+            if rule=="连续确认" and new and source:
+                self.db.execute("INSERT OR IGNORE INTO signal_scan VALUES(?,?,?,?)",(day,hm,sym,source))
+
+    def discovery(self,day):
+        rows=self.db.execute("""SELECT coalesce(c.source,'旧记录'),count(*),
+            count(CASE WHEN s.outcome!='盘后或超时发现' AND s.delay BETWEEN 0 AND ? THEN 1 END)
+            FROM signals s LEFT JOIN signal_scan c ON c.day=s.day AND c.hm=s.hm AND c.sym=s.sym
+            WHERE s.day=? AND s.rule='连续确认' AND s.found IS NOT NULL
+            GROUP BY 1 ORDER BY 1""",(SIGNAL_WINDOW,day)).fetchall()
+        count=sum(row[1] for row in rows)
+        if not count:
+            return "90 秒内发现 · 暂无首次发现记录"
+        timely=sum(row[2] for row in rows)
+        parts=" · ".join(f"{source} {yes}/{total}" for source,total,yes in rows)
+        return f"90 秒内发现 {timely}/{count}（{timely/count:.1%}） · {parts}"
     def scan(self,data,now,fresh):
         self.heartbeat(now,bool(fresh))
         self.experiments.scan(data,now)
@@ -76,18 +92,38 @@ class Review:
                 prev=self.db.execute("SELECT peak,drawdown FROM marks WHERE rule=? AND day<=? ORDER BY day DESC LIMIT 1",(rule,day)).fetchone() or (500000,0)
                 peak=max(eq,prev[0]);dd=max(prev[1],1-eq/peak)
                 self.db.execute("INSERT OR REPLACE INTO marks VALUES(?,?,?,?,?)",(day,rule,eq,peak,dd))
-    def primary_signal(self,account,args,quote):
+    def primary_signals(self,account,candidates,quotes,now):
+        ranked = []
+        for candidate in candidates:
+            distance = (candidate.price-candidate.upper)/candidate.upper if candidate.upper>0 else float("inf")
+            ranked.append((candidate.day,candidate.minute,distance,candidate.symbol,candidate))
+        for _,_,distance,_,candidate in sorted(ranked):
+            self.primary_signal(account,candidate[:4],quotes.get(candidate.symbol),decided=now,
+                                entry_distance=distance if isfinite(distance) else None)
+
+    def primary_signal(self,account,args,quote,*,decided=None,entry_distance=None):
         day,hm,sym,found=args
         key=(found.isoformat(),sym)
         state=account.state()
-        reason="已有持仓" if state["position"] else "已有候单" if state["pending"] else entry_block(quote,found)
+        now=decided or found
+        if decided is not None and (not live(now) or not 0 <= (now-confirmation_end(day,hm)).total_seconds() <= SIGNAL_WINDOW):
+            reason="执行时信号已超时"
+        else:
+            reason="已有持仓" if state["position"] else "已有候单" if state["pending"] else entry_block(quote,now)
         if not reason and self.experiments.evidence(sym,found)[1]:
             reason="近30日已知预亏公告"
         if not reason:
             cap, source = self.adaptive.begin_session(day)
-            account.signal(*args,filtered=True,allocation=cap,allocation_source=source,
-                           exit_policy=TRAILING)
-            reason="候单" if account.state()["pending"] else "未接受"
+            if decided is not None:
+                budget=state["cash"]*cap//100
+                ask=fen(quote[6])
+                if not buy_shares(budget,ask,quote[7]):
+                    reason="仓位上限内不足一手" if budget<100*ask+commission(100*ask) else "可用资金或盘口数量不足"
+            if not reason:
+                account.signal(*args,filtered=True,allocation=cap,allocation_source=source,
+                               exit_policy=TRAILING,decided=decided,entry_distance=entry_distance)
+                order=account.state()["pending"]
+                reason="候单" if order and order["symbol"]==sym and order.get("found",order["time"])==key[0] else "未接受"
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO account_actions VALUES(?,?,?,?)",(self.profile,*key,reason))
             self.db.execute("INSERT OR IGNORE INTO actual VALUES(?,?,?)",(*key,reason))
@@ -114,9 +150,10 @@ class Review:
         if pending and pending["side"]=="买入":
             state=account.state()
             if not state["pending"]:
+                found=pending.get("found",pending["time"])
                 with self.db:
-                    self.db.execute("UPDATE account_actions SET outcome=? WHERE profile=? AND found=? AND sym=?",("已模拟成交" if state["position"] else state["note"],self.profile,pending["time"],pending["symbol"]))
-                    self.db.execute("UPDATE actual SET outcome=? WHERE found=? AND sym=?",("已模拟成交" if state["position"] else state["note"],pending["time"],pending["symbol"]))
+                    self.db.execute("UPDATE account_actions SET outcome=? WHERE profile=? AND found=? AND sym=?",("已模拟成交" if state["position"] else state["note"],self.profile,found,pending["symbol"]))
+                    self.db.execute("UPDATE actual SET outcome=? WHERE found=? AND sym=?",("已模拟成交" if state["position"] else state["note"],found,pending["symbol"]))
     def report(self,day,category="全部"):
         coverage=self.db.execute("SELECT count(*),coalesce(sum(quotes),0) FROM coverage WHERE day=?",(day,)).fetchone()
         stats=[]

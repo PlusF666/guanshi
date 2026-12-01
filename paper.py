@@ -3,7 +3,7 @@ import datetime as dt
 import json
 import sqlite3
 from carry import CarryLedger
-from 全市场盯盘 import main_board
+from 全市场盯盘 import SIGNAL_WINDOW, confirmation_end, main_board
 from decimal import Decimal, ROUND_HALF_UP
 from typing import NamedTuple
 
@@ -39,6 +39,13 @@ def entry_block(quote, now):
     if (ask-bid)*1000>bid*2:
         return "买卖价差超过0.20%"
     return ""
+
+
+def buy_shares(budget, price, lots):
+    qty = min(budget//price, int(lots)*100)//100*100
+    while qty and qty*price+commission(qty*price)>budget:
+        qty -= 100
+    return qty
 
 class Exit(NamedTuple):
     shares: int
@@ -110,22 +117,28 @@ class Account:
             self.db.execute("BEGIN IMMEDIATE")
             s=self.state()
             if fn(s):self.db.execute("UPDATE paper SET state=? WHERE id=1",(json.dumps(s,ensure_ascii=False),))
-    def signal(self,day,hm,symbol,found,*,filtered=False,allocation=None,allocation_source=None,exit_policy=None):
+    def signal(self,day,hm,symbol,found,*,filtered=False,allocation=None,allocation_source=None,
+               exit_policy=None,decided=None,entry_distance=None):
         if not main_board(symbol):return
-        if not live(found) or day!=found.strftime("%Y%m%d"):return
-        end=found.replace(hour=int(hm[:2]),minute=int(hm[2:]),second=0,microsecond=0)+dt.timedelta(minutes=1)
-        if not 0<=(found-end).total_seconds()<=90:return
+        placed=decided or found
+        if not (live(found) and live(placed) and day==found.strftime("%Y%m%d")):return
+        end=confirmation_end(day,hm)
+        if not 0 <= (found-end).total_seconds() <= (placed-end).total_seconds() <= SIGNAL_WINDOW:return
         key=day+hm+symbol
         def stage(s):
             if s["position"] or s["pending"] or s["last"]==key:return False
             reason = hm+(" 量价确认与执行过滤 v2" if filtered else " 连续确认")
-            order = dict(side="买入",symbol=symbol,time=found.isoformat(),filtered=filtered)
+            order = dict(side="买入",symbol=symbol,time=placed.isoformat(),filtered=filtered)
+            if decided is not None:
+                order["found"] = found.isoformat()
             if exit_policy:
                 order["exit_policy"] = exit_policy
             if allocation is not None:
                 order["allocation"] = allocation
                 basis = "收盘 "+allocation_source if allocation_source else "缺数据默认"
                 reason = f"{hm} 连续确认 · 仓位上限 {allocation}%（{basis}）"
+            if entry_distance is not None:
+                reason += f" · 距突破位 {entry_distance:+.2%}"
             order["reason"] = reason
             s.update(last=key,pending=order,note="等待后续卖一报价")
             return True
@@ -141,7 +154,8 @@ class Account:
                     return True
                 return False
             q=quotes.get(sym)
-            if order and order["side"]=="买入" and (now-dt.datetime.fromisoformat(order["time"])).total_seconds()>90:
+            if order and order["side"]=="买入" and (
+                    now-dt.datetime.fromisoformat(order.get("found",order["time"]))).total_seconds()>SIGNAL_WINDOW:
                 s.update(pending=None,note="买入候单超时");return True
             if not q:return False
             last,_,stamp,vol,bid,bids,ask,asks=q[:8]
@@ -196,8 +210,7 @@ class Account:
             if buy:
                 # A pending buy is only allowed in an empty account, so cash is its equity.
                 budget=s["cash"]*order.get("allocation",100)//100
-                qty=(min(budget//price,int(asks)*100)//100)*100
-                while qty and qty*price+commission(qty*price)>budget:qty-=100
+                qty=buy_shares(budget,price,asks)
                 if qty<(200 if sym.startswith("sh688") else 100):
                     if int(asks)>0:
                         note="仓位上限内不足一手" if order.get("allocation") and budget<100*price+commission(100*price) else "可用资金或盘口数量不足"
