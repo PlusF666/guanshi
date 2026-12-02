@@ -2,6 +2,8 @@
 
 沪深主板行情研究与模拟交易终端。支持日、周、月 K 线、历史分时、自定义模拟本金和决策复盘。
 
+分时图左侧标价格，右侧标相对所选交易日昨收的涨跌幅。虚线为 0%，十字线显示当分钟的涨跌。
+
 ## Windows 使用
 
 在 [GitHub Releases](https://github.com/PlusF666/guanshi/releases/latest) 下载 `guanshi-windows-x64.exe`，双击运行。已有账户可先退出旧终端，再将新版放到原账户数据库所在目录。

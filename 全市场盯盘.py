@@ -81,8 +81,12 @@ def quotes(symbols,book=False):
             if book:
                 quote+=(float(f[9] or 0),int(float(f[10] or 0)),float(f[19] or 0),int(float(f[20] or 0)))
                 try:
-                    prev,opening=(round(float(f[i])*100) for i in (4,5))
-                    gap=(opening-prev)/prev if min(opening,prev)>0 else None
+                    prev = max(0, round(float(f[4])*100))
+                except (ValueError,OverflowError):
+                    prev = 0
+                try:
+                    opening = round(float(f[5])*100)
+                    gap=(opening-prev)/prev if prev and opening>0 else None
                 except (ValueError,OverflowError):
                     gap=None
                 # Tencent's quoted upper limit also covers nonstandard limit percentages.
@@ -92,7 +96,7 @@ def quotes(symbols,book=False):
                         limit_up = None
                 except (IndexError, ValueError):
                     limit_up = None
-                quote += (gap, limit_up)
+                quote += (gap, limit_up, prev/100 if prev else None)
             out[symbol]=quote
         except (IndexError,ValueError):
             continue

@@ -1,6 +1,9 @@
 """Single-stock intraday review. Prices are yuan and source volume is cumulative lots."""
 import datetime as dt
+from contextlib import closing
+from decimal import Decimal, InvalidOperation
 import json
+from math import isfinite
 import queue
 import sqlite3
 import threading
@@ -13,6 +16,54 @@ VWAP_LINE = "#edbd65"
 CHART_BG = "#161a22"
 CHART_GRID = "#2a303d"
 CHART_TEXT = "#a7aebd"
+DOWN_TEXT = "#73c8a4"
+
+
+def valid_reference(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if isfinite(value) and value > 0 else None
+
+
+def quote_reference(quote, day):
+    if quote and len(quote)>10 and quote[2].date()==day:
+        return valid_reference(quote[10])
+
+
+def change_from_close(price, previous):
+    return (price-previous)*100/previous if previous else None
+
+
+def change_label(change):
+    if change is None:
+        return "—"
+    return f"{change:+.2f}%" if round(change,2) else "0.00%"
+
+
+def change_color(change):
+    if change is None or not round(change,2):
+        return CHART_TEXT
+    return PRICE_LINE if change>0 else DOWN_TEXT
+
+
+def historical_reference(market, symbol, iso):
+    """Use the matching day's raw close minus its published change in yuan."""
+    market_id = "1" if symbol.startswith("sh") else "0"
+    end = iso.replace("-","")
+    begin = (dt.date.fromisoformat(iso)-dt.timedelta(days=8)).strftime("%Y%m%d")
+    fields = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
+    url = (f"https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={market_id}.{symbol[2:]}&"
+           f"klt=101&fqt=0&beg={begin}&end={end}&lmt=12&fields1=f1,f2,f3&fields2={fields}")
+    try:
+        data = json.loads(market.read(url))["data"]
+        for line in (data or {}).get("klines", ()):
+            parts = line.split(",")
+            if parts[0]==iso and len(parts)>=10:
+                return valid_reference(Decimal(parts[2])-Decimal(parts[9]))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, InvalidOperation):
+        return None
 
 
 def series(lines):
@@ -42,13 +93,14 @@ class Plot(W.QWidget):
     def __init__(self):
         super().__init__()
         self._rows = []
+        self.previous_close = None
         self.marks = {}
         self.hovered = None
         self.selected = None
         self.setMinimumHeight(110)
         self.setMouseTracking(True)
         self.setCursor(C.Qt.CrossCursor)
-        self.setAccessibleName("分时走势与成交量")
+        self.setAccessibleName("分时走势、较昨收涨跌幅与成交量")
 
     @property
     def rows(self):
@@ -60,7 +112,18 @@ class Plot(W.QWidget):
         self.hovered = self.selected = None
 
     def horizontal_bounds(self):
-        return 14, max(15, self.width() - 54)
+        return 56, max(57, self.width() - 68)
+
+    def price_bounds(self):
+        prices = [value for row in self.rows for value in row[2:4] if value is not None]
+        if self.previous_close:
+            prices.append(self.previous_close)
+        lo, hi = min(prices), max(prices)
+        pad = max(.015, (hi-lo)*.09)
+        return lo-pad, hi+pad
+
+    def axis_labels(self, price):
+        return f"{price:.2f}", change_label(change_from_close(price,self.previous_close))
 
     def plot_x(self, offset, afternoon=False):
         left, right = self.horizontal_bounds()
@@ -117,16 +180,28 @@ class Plot(W.QWidget):
             previous = row, x, y
         return path, area
 
-    def draw_grid(self, painter, top, floor, base, lo, hi, active_x, price_y):
+    def draw_scales(self, painter, left, right, price, y):
+        price_text, change_text = self.axis_labels(price)
+        painter.setPen(G.QColor(CHART_TEXT))
+        painter.drawText(left-7-painter.fontMetrics().horizontalAdvance(price_text),y+4,price_text)
+        if self.previous_close:
+            painter.setPen(G.QColor(change_color(change_from_close(price,self.previous_close))))
+            painter.drawText(right+7,y+4,change_text)
+
+    def draw_grid(self, painter, top, floor, base, lo, hi, active_x, price_y, reference_y):
         left, right = self.horizontal_bounds()
         metrics = painter.fontMetrics()
         for fraction in (0, .5, 1) if floor-top < 64 else (0, 1/3, 2/3, 1):
             y = round(top+(floor-top)*fraction)
             painter.setPen(G.QColor(CHART_GRID))
             painter.drawLine(left, y, right, y)
-            if abs(price_y-y) > 13:
-                painter.setPen(G.QColor(CHART_TEXT))
-                painter.drawText(right+7, y+4, f"{hi-(hi-lo)*fraction:.2f}")
+            if abs(price_y-y) > 13 and (reference_y is None or abs(reference_y-y)>14):
+                self.draw_scales(painter,left,right,hi-(hi-lo)*fraction,y)
+        if reference_y is not None:
+            painter.setPen(G.QPen(G.QColor("#667284"),1,C.Qt.DashLine))
+            painter.drawLine(left,reference_y,right,reference_y)
+            if abs(price_y-reference_y)>13:
+                self.draw_scales(painter,left,right,self.previous_close,reference_y)
         for offset, label in self.AXIS_LABELS:
             x = round(self.plot_x(offset, offset>120) + (4 if offset==120 else 0))
             painter.setPen(G.QColor(CHART_GRID))
@@ -152,13 +227,15 @@ class Plot(W.QWidget):
 
     def draw_readout(self, painter, row):
         hm, _, price, average, volume = row
+        change = change_from_close(price,self.previous_close)
         values = (
             (f"{hm[:2]}:{hm[2:]}", CHART_TEXT),
             (f"分时 {price:.2f}", PRICE_LINE),
+            (f"涨跌 {change_label(change)}", change_color(change)),
             (f"均价 {average:.2f}" if average is not None else "均价 —", VWAP_LINE),
             (f"量 {volume:,.0f} 手" if volume is not None else "量 —", CHART_TEXT),
         )
-        x = self.horizontal_bounds()[0]
+        x = 14
         for text, color in values:
             width = painter.fontMetrics().horizontalAdvance(text)
             if x+width <= self.width()-10:
@@ -183,17 +260,16 @@ class Plot(W.QWidget):
         left, right = self.horizontal_bounds()
         top, base = 30, self.height()-24
         floor = top+max(10, round((base-top)*.73))
-        prices = [value for row in self.rows for value in row[2:4] if value is not None]
-        pad = max(.015, (max(prices)-min(prices))*.09)
-        lo, hi = min(prices)-pad, max(prices)+pad
+        lo, hi = self.price_bounds()
         def y_at(price):
             return floor-(price-lo)/(hi-lo)*(floor-top)
         active = self.hovered or self.selected
         readout = active or self.rows[-1]
         active_x = round(self.row_x(readout))
         active_y = round(y_at(readout[2]))
+        reference_y = round(y_at(self.previous_close)) if self.previous_close else None
         self.draw_readout(painter, readout)
-        self.draw_grid(painter, top, floor, base, lo, hi, active_x if active else None, active_y)
+        self.draw_grid(painter, top, floor, base, lo, hi, active_x if active else None, active_y, reference_y)
 
         peak = max([row[4] or 0 for row in self.rows]+[1])
         bar_width = max(1.0, (right-left)/350)
@@ -238,7 +314,10 @@ class Plot(W.QWidget):
         painter.setPen(G.QPen(G.QColor(CHART_BG), 1))
         painter.setBrush(G.QColor(PRICE_LINE))
         painter.drawEllipse(C.QPointF(active_x, active_y), 3.4, 3.4)
-        self.draw_badge(painter, f"{price:.2f}", (right+self.width())/2, active_y-9, "#ffffff")
+        self.draw_badge(painter, f"{price:.2f}", left/2, active_y-9, "#ffffff")
+        change = change_from_close(price,self.previous_close)
+        if change is not None:
+            self.draw_badge(painter, change_label(change), (right+self.width())/2, active_y-9, change_color(change))
 
 
 from candlechart import DailyPlot, historical_five, benchmarks
@@ -371,7 +450,8 @@ class Inspector(W.QWidget):
                     daily.events.setdefault(stamp[:10],set()).add(side)
             plot.setVisible(not daily_mode);daily.setVisible(daily_mode)
             daily.bars=[];daily.status="正在读取日 K";daily.update()
-            plot.rows=[];plot.marks={};plot.update();log.clear();detail.clear();detail.hide();evidence.clear();previous_volumes.clear();today_volume.clear()
+            plot.rows=[];plot.previous_close=None;plot.marks={};plot.update()
+            log.clear();detail.clear();detail.hide();evidence.clear();previous_volumes.clear();today_volume.clear()
             if len(sym)!=8 or not market.main_board(sym):
                 self.symbol=None
                 self.series_status="请输入沪深主板股票代码或简称"
@@ -380,6 +460,7 @@ class Inspector(W.QWidget):
             self.symbol=sym
             self.series_status="正在读取日 K" if daily_mode else "正在读取分时"
             self.update_quote()
+            live_reference = quote_reference(terminal.data.get(sym), date.date().toPyDate())
             notes = []
             for hm,rule,found,outcome in terminal.review.db.execute("SELECT hm,rule,found,outcome FROM signals WHERE sym=? AND day=? ORDER BY hm,rule",(sym,day)):
                 plot.marks[hm]="确" if rule=="连续确认" else "突"
@@ -418,26 +499,39 @@ class Inspector(W.QWidget):
                         status=f"{basis}{dict(day='日',week='周',month='月')[period]} K · 截至 {bars[-1][0]}" if bars else "行情源未返回该时段日 K"
                     except Exception:
                         bars=[];status="日 K 读取失败，可重新查询"
-                    inbox.put((token,status,[],[],{},bars,{}))
+                    inbox.put((token,status,[],[],{},bars,{},None))
                     if bars:
                         refs=benchmarks(market,sym,period,start,iso)
-                        inbox.put((token,None,None,None,None,None,refs))
+                        inbox.put((token,None,None,None,None,None,refs,None))
                     return
                 if weekend:
-                    inbox.put((token,"周末休市，可切换日 K 查看此前走势",[],[],{},[],{}));return
+                    inbox.put((token,"周末休市，可切换日 K 查看此前走势",[],[],{},[],{},None));return
+                previous = live_reference
                 try:
                     days=market.minute_data(sym)
                     data=next((d for d in days if d["date"]==day),None)
                     rows=series(data["data"]) if data else []
+                    previous = previous or valid_reference(data.get("prec") if data else None)
                     status="分钟行情" if rows else "行情源未返回该日数据"
                 except Exception:
                     rows=[];status="分时读取失败，可重新查询"
+                cache_path = market.ROOT/"历史分钟行情.sqlite3"
                 try:
-                    with sqlite3.connect(market.ROOT/"历史分钟行情.sqlite3",timeout=3) as cache:
+                    with closing(sqlite3.connect(cache_path,timeout=3)) as cache, cache:
                         cache.execute("CREATE TABLE IF NOT EXISTS minutes(sym,day,data,PRIMARY KEY(sym,day))")
+                        cache.execute("CREATE TABLE IF NOT EXISTS minute_reference(sym,day,price,PRIMARY KEY(sym,day))")
                         for item in days:
                             if item.get("data"):
                                 cache.execute("INSERT INTO minutes VALUES(?,?,?) ON CONFLICT(sym,day) DO UPDATE SET data=excluded.data WHERE length(excluded.data)>=length(data)",(sym,item["date"],json.dumps(item["data"])))
+                            reference = valid_reference(item.get("prec"))
+                            if reference:
+                                cache.execute("INSERT OR REPLACE INTO minute_reference VALUES(?,?,?)",
+                                              (sym,item["date"],reference))
+                        if previous:
+                            cache.execute("INSERT OR REPLACE INTO minute_reference VALUES(?,?,?)",(sym,day,previous))
+                        else:
+                            saved_reference=cache.execute("SELECT price FROM minute_reference WHERE sym=? AND day=?",(sym,day)).fetchone()
+                            previous=valid_reference(saved_reference[0]) if saved_reference else None
                         if not rows:
                             saved=cache.execute("SELECT data FROM minutes WHERE sym=? AND day=?",(sym,day)).fetchone()
                             if saved:
@@ -446,7 +540,9 @@ class Inspector(W.QWidget):
                 if not rows and sym=="sz000711" and day=="20261116":
                     sample=Path(__file__).with_name("711minute.json")
                     if sample.exists():
-                        with sample.open(encoding="utf8") as f:rows=series(json.load(f)["data"])
+                        with sample.open(encoding="utf8") as f: bundled=json.load(f)
+                        rows=series(bundled["data"])
+                        previous=previous or valid_reference(bundled.get("prec"))
                         status="本地历史分时样本"
                 if not rows:
                     try:
@@ -455,18 +551,32 @@ class Inspector(W.QWidget):
                     except Exception:pass
                 def volumes(d):return {v[0]:float(v[2]) for v in (line.split() for line in d.get("data",[]))}
                 past=sorted((d for d in days if d["date"]<day),key=lambda d:d["date"],reverse=True)[:2]
-                inbox.put((token,status,rows,[volumes(d) for d in past],volumes(data or {}),[],{}))
+                inbox.put((token,status,rows,[volumes(d) for d in past],volumes(data or {}),[],{},previous))
+                if rows and previous is None:
+                    previous = historical_reference(market,sym,iso)
+                    if previous:
+                        inbox.put((token,None,None,None,None,None,None,previous))
+                        try:
+                            with closing(sqlite3.connect(cache_path,timeout=3)) as cache, cache:
+                                cache.execute("INSERT OR IGNORE INTO minute_reference VALUES(?,?,?)",(sym,day,previous))
+                        except (OSError,sqlite3.Error):
+                            pass
             threading.Thread(target=fetch,daemon=True).start()
 
         def receive():
             while not inbox.empty():
-                token,status,rows,prior,volumes,bars,refs=inbox.get_nowait()
+                token,status,rows,prior,volumes,bars,refs,previous=inbox.get_nowait()
                 if token==generation:
                     if status is None:
-                        daily.refs=refs;daily.update();continue
+                        if previous is not None:
+                            plot.previous_close=previous;plot.update();self.update_quote()
+                        else:
+                            daily.refs=refs;daily.update()
+                        continue
                     self.series_status=status
                     daily.load(bars);daily.status=status;daily.update()
-                    plot.rows=rows;previous_volumes[:]=prior;today_volume.update(volumes);plot.update()
+                    plot.rows=rows;plot.previous_close=previous
+                    previous_volumes[:]=prior;today_volume.update(volumes);plot.update()
                     self.update_quote()
         timer=C.QTimer(self);timer.timeout.connect(receive);timer.start(100)
         button.clicked.connect(search);code.returnPressed.connect(search)
@@ -496,13 +606,19 @@ class Inspector(W.QWidget):
             self.price.setText(f"{self.daily.bars[-1][2]:.2f}")
             self.change.setText(self.mode.currentText()+"末价")
         elif selected==today and quote and quote[2].date()==today:
+            previous = quote_reference(quote,selected)
+            if previous and previous != self.plot.previous_close:
+                self.plot.previous_close=previous;self.plot.update()
             self.price.setText(f"{quote[0]:.2f}")
             change=quote[1]
-            self.change.setText(f"{change:+.2f}%" if change else "0.00%")
+            self.change.setText(change_label(change))
             color="#bc2338" if change>0 else "#127653" if change<0 else color
         elif self.plot.rows:
-            self.price.setText(f"{self.plot.rows[-1][2]:.2f}")
-            self.change.setText("分时末价")
+            price=self.plot.rows[-1][2]
+            self.price.setText(f"{price:.2f}")
+            change=change_from_close(price,self.plot.previous_close)
+            self.change.setText(change_label(change) if change is not None else "昨收缺失")
+            color="#bc2338" if change and change>0 else "#127653" if change and change<0 else color
         else:
             self.price.setText("—")
             self.change.clear()
