@@ -87,6 +87,7 @@ def series(lines):
 
 class Plot(W.QWidget):
     clicked = C.pyqtSignal(str)
+    CHANGE_LIMIT = .10
     AXIS_LABELS = ((0, "09:30"), (60, "10:30"), (120, "11:30 / 13:00"),
                    (180, "14:00"), (240, "15:00"))
 
@@ -115,9 +116,10 @@ class Plot(W.QWidget):
         return 56, max(57, self.width() - 68)
 
     def price_bounds(self):
-        prices = [value for row in self.rows for value in row[2:4] if value is not None]
         if self.previous_close:
-            prices.append(self.previous_close)
+            return (self.previous_close * (1 - self.CHANGE_LIMIT),
+                    self.previous_close * (1 + self.CHANGE_LIMIT))
+        prices = [value for row in self.rows for value in row[2:4] if value is not None]
         lo, hi = min(prices), max(prices)
         pad = max(.015, (hi-lo)*.09)
         return lo-pad, hi+pad
@@ -188,20 +190,23 @@ class Plot(W.QWidget):
             painter.setPen(G.QColor(change_color(change_from_close(price,self.previous_close))))
             painter.drawText(right+7,y+4,change_text)
 
-    def draw_grid(self, painter, top, floor, base, lo, hi, active_x, price_y, reference_y):
+    def draw_grid(self, painter, top, floor, base, lo, hi, active_x, price_y):
         left, right = self.horizontal_bounds()
         metrics = painter.fontMetrics()
-        for fraction in (0, .5, 1) if floor-top < 64 else (0, 1/3, 2/3, 1):
+        fixed_scale = bool(self.previous_close)
+        fractions = (0, .5, 1)
+        if floor-top >= 72:
+            fractions = (0, .25, .5, .75, 1) if fixed_scale else (0, 1/3, 2/3, 1)
+        scale_rows = []
+        for fraction in fractions:
             y = round(top+(floor-top)*fraction)
-            painter.setPen(G.QColor(CHART_GRID))
+            reference = fixed_scale and fraction == .5
+            painter.setPen(G.QPen(G.QColor("#667284"), 1, C.Qt.DashLine) if reference else G.QColor(CHART_GRID))
             painter.drawLine(left, y, right, y)
-            if abs(price_y-y) > 13 and (reference_y is None or abs(reference_y-y)>14):
-                self.draw_scales(painter,left,right,hi-(hi-lo)*fraction,y)
-        if reference_y is not None:
-            painter.setPen(G.QPen(G.QColor("#667284"),1,C.Qt.DashLine))
-            painter.drawLine(left,reference_y,right,reference_y)
-            if abs(price_y-reference_y)>13:
-                self.draw_scales(painter,left,right,self.previous_close,reference_y)
+            if fixed_scale or abs(price_y-y) > 13:
+                price = self.previous_close if reference else hi-(hi-lo)*fraction
+                self.draw_scales(painter, left, right, price, y)
+                scale_rows.append(y)
         for offset, label in self.AXIS_LABELS:
             x = round(self.plot_x(offset, offset>120) + (4 if offset==120 else 0))
             painter.setPen(G.QColor(CHART_GRID))
@@ -214,6 +219,7 @@ class Plot(W.QWidget):
                     painter.drawText(text_x, self.height()-7, label)
         painter.setPen(G.QColor(CHART_GRID))
         painter.drawLine(left, base, right, base)
+        return scale_rows
 
     def draw_badge(self, painter, text, x, y, color):
         width = painter.fontMetrics().horizontalAdvance(text)+10
@@ -262,14 +268,14 @@ class Plot(W.QWidget):
         floor = top+max(10, round((base-top)*.73))
         lo, hi = self.price_bounds()
         def y_at(price):
-            return floor-(price-lo)/(hi-lo)*(floor-top)
+            fraction = (price-lo)/(hi-lo)
+            return floor-min(1, max(0, fraction))*(floor-top)
         active = self.hovered or self.selected
         readout = active or self.rows[-1]
         active_x = round(self.row_x(readout))
         active_y = round(y_at(readout[2]))
-        reference_y = round(y_at(self.previous_close)) if self.previous_close else None
         self.draw_readout(painter, readout)
-        self.draw_grid(painter, top, floor, base, lo, hi, active_x if active else None, active_y, reference_y)
+        scale_rows = self.draw_grid(painter, top, floor, base, lo, hi, active_x if active else None, active_y)
 
         peak = max([row[4] or 0 for row in self.rows]+[1])
         bar_width = max(1.0, (right-left)/350)
@@ -314,10 +320,11 @@ class Plot(W.QWidget):
         painter.setPen(G.QPen(G.QColor(CHART_BG), 1))
         painter.setBrush(G.QColor(PRICE_LINE))
         painter.drawEllipse(C.QPointF(active_x, active_y), 3.4, 3.4)
-        self.draw_badge(painter, f"{price:.2f}", left/2, active_y-9, "#ffffff")
-        change = change_from_close(price,self.previous_close)
-        if change is not None:
-            self.draw_badge(painter, change_label(change), (right+self.width())/2, active_y-9, change_color(change))
+        if all(abs(active_y-y) > 14 for y in scale_rows):
+            self.draw_badge(painter, f"{price:.2f}", left/2, active_y-9, "#ffffff")
+            change = change_from_close(price,self.previous_close)
+            if change is not None:
+                self.draw_badge(painter, change_label(change), (right+self.width())/2, active_y-9, change_color(change))
 
 
 from candlechart import DailyPlot, historical_five, benchmarks
