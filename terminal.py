@@ -318,7 +318,7 @@ class Terminal(W.QMainWindow):
 
         account,al=panel()
         controls=W.QHBoxLayout()
-        controls.addWidget(label("交易账户","sectionTitle"))
+        controls.addWidget(label("查看账户","sectionTitle"))
         self.accounts=W.QComboBox()
         controls.addWidget(self.accounts)
         for number,amount in self.registry.execute("SELECT id,capital FROM profiles ORDER BY id"):
@@ -382,7 +382,7 @@ class Terminal(W.QMainWindow):
         review_heading.addStretch()
         review_heading.addWidget(label("双击记录查看当日分时","muted"))
         rl.addLayout(review_heading)
-        self.reviewrows=Rows(["行情分钟","代码","规则","首次发现","延迟(秒)","对照账户","主账户"])
+        self.reviewrows=Rows(["行情分钟","代码","规则","首次发现","延迟(秒)","对照账户","本账户"])
         records=table(self.reviewrows)
         records.doubleClicked.connect(self.open_review)
         rl.addWidget(records,1)
@@ -415,27 +415,32 @@ class Terminal(W.QMainWindow):
             self.registry.execute("CREATE TABLE IF NOT EXISTS active(id INTEGER PRIMARY KEY CHECK(id=1),profile INTEGER NOT NULL)")
             self.registry.execute("INSERT OR IGNORE INTO profiles VALUES(1,500000)")
             self.registry.execute("INSERT OR IGNORE INTO active VALUES(1,1)")
-        self.active_id,amount=self.registry.execute("SELECT p.id,p.capital FROM profiles p JOIN active a ON a.profile=p.id").fetchone()
-        self.review.profile=self.active_id
-        self.account=Account(self.account_path(self.active_id),amount)
-        self.activated=None
+        self.active_id=self.registry.execute("SELECT profile FROM active WHERE id=1").fetchone()[0]
+        self.paper_accounts={number:Account(self.account_path(number),capital)
+                             for number,capital in self.registry.execute("SELECT id,capital FROM profiles ORDER BY id")}
+        self.account_created={}
+
+    @property
+    def account(self):
+        return self.paper_accounts[self.active_id]
+
     def new_account(self):
         amount,ok=W.QInputDialog.getDouble(self,"新建模拟账户","初始资金（元）",5000,0.01,999999999.99,2)
         if not ok:return
         capital=fen(amount)
         with self.registry:
             number=self.registry.execute("INSERT INTO profiles(capital) VALUES(?)",(capital,)).lastrowid
+            account=Account(self.account_path(number),capital)
+        self.paper_accounts[number]=account
+        self.account_created[number]=dt.datetime.now(market.CN)
         self.accounts.addItem(f"账户 {number} · 本金 {capital/100:,.2f} 元",number)
         self.accounts.setCurrentIndex(self.accounts.count()-1)
     def switch_account(self,index):
         number=self.accounts.itemData(index)
         if number is None or number==self.active_id:return
-        capital=self.registry.execute("SELECT capital FROM profiles WHERE id=?",(number,)).fetchone()[0]
-        next_account=Account(self.account_path(number),capital)
         with self.registry:self.registry.execute("UPDATE active SET profile=? WHERE id=1",(number,))
-        self.account.db.close()
-        self.account=next_account;self.active_id=number;self.activated=dt.datetime.now(market.CN)
-        self.review.profile=number;self.show_account();self.refresh_cheap();self.inspector.search();self.show_review()
+        self.active_id=number
+        self.show_account();self.refresh_cheap();self.inspector.search();self.show_review()
     def worker(self):
         db=market.ROOT/"全市场盯盘记录.sqlite3"
         if db.exists():
@@ -457,7 +462,7 @@ class Terminal(W.QMainWindow):
         fills=self.account.db.execute("SELECT side,symbol FROM fills WHERE stamp>=? ORDER BY id",(now.date().isoformat(),)).fetchall()
         trades="、".join(f"{side}{sym[2:]}" for side,sym in fills[-3:]) or "暂无成交"
         unrealized=(pos["mark"]-pos["price"])*pos["shares"]/100 if pos else 0
-        self.today.setText(f"模拟账户 {self.active_id}　·　本金 {s.get('capital',500000)/100:,.2f} 元")
+        self.today.setText(f"模拟账户 {self.active_id}　·　本金 {s.get('capital',500000)/100:,.2f} 元　·　自动模拟 {len(self.paper_accounts)} 个账户")
         cash, pnl, count=self.account_stats
         cash.setText(f"{s['cash']/100:,.2f}")
         pnl.setText(f"{unrealized:+,.2f}")
@@ -509,11 +514,11 @@ class Terminal(W.QMainWindow):
     def show_review(self,*args):
         if self.pages.currentIndex()!=4:return
         day=self.reviewdate.date().toString("yyyyMMdd")
-        coverage,stats,rows=self.review.report(day,self.category.currentText())
+        coverage,stats,rows=self.review.report(day,self.category.currentText(),profile=self.active_id)
         if self.category.currentText()=="本账户已成交":
             rows=[(stamp[11:16],sym,side,"—","—","—",f"{shares} 股 × {price/100:.2f}") for stamp,sym,side,shares,price in self.account.db.execute("SELECT stamp,symbol,side,shares,price FROM fills WHERE replace(substr(stamp,1,10),'-','')=? ORDER BY stamp DESC",(day,))]
-        decisions=self.review.db.execute("SELECT outcome,count(*) FROM account_actions WHERE profile=? AND substr(found,1,10)=? GROUP BY outcome ORDER BY count(*) DESC",(self.review.profile,self.reviewdate.date().toString("yyyy-MM-dd"))).fetchall()
-        self.experiment.setText("主账户决策　"+"　".join(f"{reason} {count} 次" for reason,count in decisions) if decisions else "当日暂无主账户决策")
+        decisions=self.review.db.execute("SELECT outcome,count(*) FROM account_actions WHERE profile=? AND substr(found,1,10)=? GROUP BY outcome ORDER BY count(*) DESC",(self.active_id,self.reviewdate.date().toString("yyyy-MM-dd"))).fetchall()
+        self.experiment.setText("本账户决策　"+"　".join(f"{reason} {count} 次" for reason,count in decisions) if decisions else "当日暂无本账户决策")
         post,online,unknown=self.review.db.execute("""SELECT count(CASE WHEN substr(found,12,5)>='15:00' THEN 1 END),
         count(CASE WHEN substr(found,12,5)<'15:00' AND c.hm IS NOT NULL THEN 1 END),
         count(CASE WHEN substr(found,12,5)<'15:00' AND c.hm IS NULL THEN 1 END)
@@ -634,7 +639,9 @@ class Terminal(W.QMainWindow):
                 if fresh and market.session(received) and self.adaptive_day!=day:
                     self.review.adaptive.begin_session(day)
                     self.adaptive_day=day
-                self.review.primary_scan(self.account,self.data,received,self.names);self.review.heartbeat(received,bool(fresh));self.show_account()
+                for profile,account in self.paper_accounts.items():
+                    self.review.primary_scan(account,self.data,received,self.names,profile=profile)
+                self.review.heartbeat(received,bool(fresh));self.show_account()
                 self.refresh_cheap();self.refresh();self.display();self.inspector.update_quote()
                 self.status.setText(("行情中断或延迟 · " if market.session(now) and not fresh else "")+f"名录 {len(self.names):,}　·　当日成交 {current:,}　·　盘中90秒内报价 {fresh:,}　·　扫描 {elapsed:.1f} 秒　·　失败批次 {errors}")
             elif k=="market_close":
@@ -651,18 +658,24 @@ class Terminal(W.QMainWindow):
                 self.review.audit.checked(*v)
             elif k=="review_signal":self.review.signal(*v,compare=False)
             elif k=="audit_signal":
-                self.review.audit.record(*v,self.data,self.active_id)
+                self.review.audit.record(*v,self.data)
             elif k=="audit_industries":
                 self.review.audit.set_industries(*v)
                 self.industry_day=v[-1].date()
             elif k=="audit_calendar":self.review.audit.confirm_sessions(v)
             elif k=="paper_signals":
-                choices=[candidate for candidate in v if self.activated is None or candidate.found>=self.activated]
-                if choices:
-                    self.review.primary_signals(self.account,choices,self.data,dt.datetime.now(market.CN))
-                    self.show_account()
+                decided=dt.datetime.now(market.CN)
+                for profile,account in self.paper_accounts.items():
+                    created=self.account_created.get(profile)
+                    choices=v if created is None else [candidate for candidate in v if candidate.found>=created]
+                    self.review.primary_signals(account,choices,self.data,decided,profile=profile)
+                self.show_account()
             elif k=="paper_signal":
-                if self.activated is None or v[-1]>=self.activated:self.review.primary_signal(self.account,v,self.data.get(v[2]));self.show_account()
+                for profile,account in self.paper_accounts.items():
+                    created=self.account_created.get(profile)
+                    if created is None or v[-1]>=created:
+                        self.review.primary_signal(account,v,self.data.get(v[2]),profile=profile)
+                self.show_account()
             elif k=="history":signals.extend((d,t,s,self.names.get(s,"—"),kind,f"{p:.2f}") for d,t,s,kind,p in v)
             elif k=="event":signals.append(tuple(map(str,v)))
             elif k=="progress":self.progress.setText(v)
@@ -671,7 +684,9 @@ class Terminal(W.QMainWindow):
             combined=[(d,t,s,self.names.get(s,n),kind,p) for d,t,s,n,kind,p in signals+self.events.rows]
             self.events.replace(sorted(combined,key=lambda r:(r[0],r[1]),reverse=True)[:500])
     def closeEvent(self,event):
-        self.stop.set();event.accept()
+        self.stop.set()
+        self.timer.stop()
+        event.accept()
 
 if __name__=="__main__":
     W.QApplication.setAttribute(C.Qt.AA_EnableHighDpiScaling)

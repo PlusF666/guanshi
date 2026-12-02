@@ -17,7 +17,6 @@ class Review:
         CREATE TABLE IF NOT EXISTS coverage(day TEXT,hm TEXT,quotes INTEGER DEFAULT 0,PRIMARY KEY(day,hm));
         CREATE TABLE IF NOT EXISTS signals(day TEXT,hm TEXT,sym TEXT,rule TEXT,found TEXT,delay REAL,outcome TEXT,
           PRIMARY KEY(day,hm,sym,rule));
-        CREATE TABLE IF NOT EXISTS actual(found TEXT,sym TEXT,outcome TEXT,PRIMARY KEY(found,sym));
         CREATE TABLE IF NOT EXISTS marks(day TEXT,rule TEXT,equity INTEGER,peak INTEGER,drawdown REAL,
           PRIMARY KEY(day,rule));
         """)
@@ -34,7 +33,6 @@ class Review:
         self.experiments=Experiments(root,self.db)
         self.adaptive=AdaptivePolicy(self.db)
         self.audit=ExecutionAudit(self.db)
-        self.profile=1
         self.minute=None
     def heartbeat(self,now,quotes=False):
         day,hm=now.strftime("%Y%m%d"),now.strftime("%H%M")
@@ -92,16 +90,16 @@ class Review:
                 prev=self.db.execute("SELECT peak,drawdown FROM marks WHERE rule=? AND day<=? ORDER BY day DESC LIMIT 1",(rule,day)).fetchone() or (500000,0)
                 peak=max(eq,prev[0]);dd=max(prev[1],1-eq/peak)
                 self.db.execute("INSERT OR REPLACE INTO marks VALUES(?,?,?,?,?)",(day,rule,eq,peak,dd))
-    def primary_signals(self,account,candidates,quotes,now):
+    def primary_signals(self,account,candidates,quotes,now,*,profile=1):
         ranked = []
         for candidate in candidates:
             distance = (candidate.price-candidate.upper)/candidate.upper if candidate.upper>0 else float("inf")
             ranked.append((candidate.day,candidate.minute,distance,candidate.symbol,candidate))
         for _,_,distance,_,candidate in sorted(ranked):
             self.primary_signal(account,candidate[:4],quotes.get(candidate.symbol),decided=now,
-                                entry_distance=distance if isfinite(distance) else None)
+                                entry_distance=distance if isfinite(distance) else None,profile=profile)
 
-    def primary_signal(self,account,args,quote,*,decided=None,entry_distance=None):
+    def primary_signal(self,account,args,quote,*,decided=None,entry_distance=None,profile=1):
         day,hm,sym,found=args
         key=(found.isoformat(),sym)
         state=account.state()
@@ -125,8 +123,7 @@ class Review:
                 order=account.state()["pending"]
                 reason="候单" if order and order["symbol"]==sym and order.get("found",order["time"])==key[0] else "未接受"
         with self.db:
-            self.db.execute("INSERT OR IGNORE INTO account_actions VALUES(?,?,?,?)",(self.profile,*key,reason))
-            self.db.execute("INSERT OR IGNORE INTO actual VALUES(?,?,?)",(*key,reason))
+            self.db.execute("INSERT OR IGNORE INTO account_actions VALUES(?,?,?,?)",(profile,*key,reason))
     def market_close(self,names,data,now):
         self.adaptive.observe_close(names,data,now)
         save_board_close(self.db,names,data,now)
@@ -140,21 +137,20 @@ class Review:
             context["industry_seen"] = seen.isoformat()
         return context
 
-    def primary_scan(self,account,data,now,names=None):
+    def primary_scan(self,account,data,now,names=None,*,profile=1):
         before=account.state()
         pending=before["pending"]
-        self.audit.holding(self.profile,before["position"],data,now)
+        self.audit.holding(profile,before["position"],data,now)
         account.scan(data,now,market_context=lambda symbol:self.carry_context(names or {},data,now,symbol))
         if now.hour>=15:
-            self.audit.account_close(self.profile,account.state(),data,now)
+            self.audit.account_close(profile,account.state(),data,now)
         if pending and pending["side"]=="买入":
             state=account.state()
             if not state["pending"]:
                 found=pending.get("found",pending["time"])
                 with self.db:
-                    self.db.execute("UPDATE account_actions SET outcome=? WHERE profile=? AND found=? AND sym=?",("已模拟成交" if state["position"] else state["note"],self.profile,found,pending["symbol"]))
-                    self.db.execute("UPDATE actual SET outcome=? WHERE found=? AND sym=?",("已模拟成交" if state["position"] else state["note"],found,pending["symbol"]))
-    def report(self,day,category="全部"):
+                    self.db.execute("UPDATE account_actions SET outcome=? WHERE profile=? AND found=? AND sym=?",("已模拟成交" if state["position"] else state["note"],profile,found,pending["symbol"]))
+    def report(self,day,category="全部",*,profile=1):
         coverage=self.db.execute("SELECT count(*),coalesce(sum(quotes),0) FROM coverage WHERE day=?",(day,)).fetchone()
         stats=[]
         for rule,name in RULES.items():
@@ -162,6 +158,6 @@ class Review:
             mark=self.db.execute("SELECT equity,drawdown FROM marks WHERE day=? AND rule=?",(day,rule)).fetchone()
             stats.append((name,str(total),str(timely),str(bought),f"{100*bought/timely:.1f}%" if timely else "—",f"{(mark[0]-500000)/100:+.2f}" if mark else "—",f"{100*mark[1]:.2f}%" if mark else "—"))
         clause={"全部":"","本账户已成交":" AND a.outcome='已模拟成交'","盘中未成交":" AND s.found IS NOT NULL AND s.delay BETWEEN 0 AND 90 AND s.outcome!='盘后或超时发现' AND coalesce(a.outcome,'')!='已模拟成交'","盘后或超时":" AND s.outcome='盘后或超时发现'"}[category]
-        rows=self.db.execute("SELECT s.hm,s.sym,s.rule,s.found,s.delay,s.outcome,a.outcome FROM signals s LEFT JOIN account_actions a ON a.profile=? AND s.found=a.found AND s.sym=a.sym AND s.rule='连续确认' AND s.outcome NOT IN ('旧记录：首次发现未知','盘后或超时发现') WHERE s.day=?"+clause+" ORDER BY s.hm DESC,s.sym LIMIT 500",(self.profile,day))
+        rows=self.db.execute("SELECT s.hm,s.sym,s.rule,s.found,s.delay,s.outcome,a.outcome FROM signals s LEFT JOIN account_actions a ON a.profile=? AND s.found=a.found AND s.sym=a.sym AND s.rule='连续确认' AND s.outcome NOT IN ('旧记录：首次发现未知','盘后或超时发现') WHERE s.day=?"+clause+" ORDER BY s.hm DESC,s.sym LIMIT 500",(profile,day))
         detail=[(hm,sym,rule,t[11:19] if t else "未知",f"{delay:.0f}" if delay is not None else "—",reason,actual or (reason if rule=="连续确认" and reason in ("盘后或超时发现","旧记录：首次发现未知") else "—")) for hm,sym,rule,t,delay,reason,actual in rows]
         return coverage,stats,detail

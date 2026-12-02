@@ -120,7 +120,8 @@ class ExecutionAudit:
                 options.append((abs(log(price_ratio))+abs(log(value_ratio)),candidate))
         return min(options)[1] if options else None
 
-    def record(self,day,minute,symbol,kind,found,price,upper,quote,quotes,profile):
+    def record(self,day,minute,symbol,kind,found,price,upper,quote,quotes,profile=0):
+        # The observation is shared across accounts. Keep the legacy profile column.
         end=dt.datetime.strptime(day+minute,"%Y%m%d%H%M").replace(tzinfo=found.tzinfo)+dt.timedelta(minutes=1)
         lag=(found-end).total_seconds()
         status="首次突破记录"
@@ -304,12 +305,12 @@ class ExecutionAudit:
         lines.extend(("", "|分钟|股票|发现时间|发现时买一/卖一|账户结果|配对|次日首个可卖参照|","|---|---|---|---|---|---|---|"))
         recent=self.db.execute("""SELECT a.minute,a.symbol,a.found,a.quote,act.outcome,a.status,c.symbol,c.entry_status,s.entry_status,s.sell_quote,s.sell_seen,b.previous_day
             FROM audit_signal a
-            LEFT JOIN account_actions act ON act.profile=a.profile AND act.found=a.found AND act.sym=a.symbol
+            LEFT JOIN account_actions act ON act.profile=? AND act.found=a.found AND act.sym=a.symbol
             LEFT JOIN audit_leg s ON s.id=a.id AND s.role=0
             LEFT JOIN audit_leg c ON c.id=a.id AND c.role=1
             LEFT JOIN audit_session b ON b.day=replace(substr(s.sell_seen,1,10),'-','')
             WHERE a.day=? AND a.kind='连续确认'
-            ORDER BY (s.id IS NOT NULL) DESC,a.found DESC LIMIT 100""",(day,)).fetchall()
+            ORDER BY (s.id IS NOT NULL) DESC,a.found DESC LIMIT 100""",(profile,day)).fetchall()
         for hm,symbol,found,raw,action,status,control,control_stage,stage,sold,sell_seen,previous in recent:
             q=json.loads(raw) if raw else None
             book=f"{q[4]:.2f}×{q[5]}手 / {q[6]:.2f}×{q[7]}手（{q[0][11:19]}）" if q and len(q)>=8 else "—"
