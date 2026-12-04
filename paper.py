@@ -10,6 +10,7 @@ from typing import NamedTuple
 TRAILING = "移动止盈 v3"
 MIN_TRIM_FEN = 100_000
 LATE_EXIT = "尾盘退出"
+NOTICE_RISK = "近30日已知预亏公告"
 
 def fen(price):
     return int((Decimal(str(price))*100).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
@@ -143,7 +144,7 @@ class Account:
             s.update(last=key,pending=order,note="等待后续卖一报价")
             return True
         self.update(stage)
-    def scan(self,quotes,now,*,market_context=None):
+    def scan(self,quotes,now,*,market_context=None,entry_risk=None):
         def step(s):
             pos=s["position"];order=s["pending"]
             sym=(pos or order or {}).get("symbol")
@@ -201,6 +202,8 @@ class Account:
             buy=order["side"]=="买入"
             if buy and order.get("filtered"):
                 block=entry_block(q,now)
+                if not block and entry_risk and entry_risk(sym):
+                    block=NOTICE_RISK
                 if block:
                     s.update(pending=None,note="成交前取消："+block)
                     return True

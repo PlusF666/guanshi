@@ -5,7 +5,7 @@ from adaptive import AdaptivePolicy
 from carry import pulse, save_board_close
 from experiments import Experiments
 from execution_audit import ExecutionAudit, fresh
-from paper import Account, TRAILING, buy_shares, commission, entry_block, fen, live
+from paper import Account, NOTICE_RISK, TRAILING, buy_shares, commission, entry_block, fen, live
 from 全市场盯盘 import SIGNAL_WINDOW, confirmation_end
 
 RULES={"连续确认":"历史 · 连续确认","分钟突破":"历史 · 首次突破"}
@@ -108,8 +108,8 @@ class Review:
             reason="执行时信号已超时"
         else:
             reason="已有持仓" if state["position"] else "已有候单" if state["pending"] else entry_block(quote,now)
-        if not reason and self.experiments.evidence(sym,found)[1]:
-            reason="近30日已知预亏公告"
+        if not reason and self.experiments.evidence(sym,now)[1]:
+            reason=NOTICE_RISK
         if not reason:
             cap, source = self.adaptive.begin_session(day)
             if decided is not None:
@@ -141,7 +141,8 @@ class Review:
         before=account.state()
         pending=before["pending"]
         self.audit.holding(profile,before["position"],data,now)
-        account.scan(data,now,market_context=lambda symbol:self.carry_context(names or {},data,now,symbol))
+        account.scan(data,now,market_context=lambda symbol:self.carry_context(names or {},data,now,symbol),
+                     entry_risk=lambda symbol:self.experiments.evidence(symbol,now)[1])
         if now.hour>=15:
             self.audit.account_close(profile,account.state(),data,now)
         if pending and pending["side"]=="买入":
