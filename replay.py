@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from secrets import token_hex
 
-from paper import Account, TRAILING, commission, fen
+from paper import Account, TRAILING, buy_shares, commission, fen, sale_proceeds
 from replay_data import load, market, previous_refresh, refresh, session_minutes
 
 MIN_TRAIN_DAYS = 10
@@ -150,8 +150,8 @@ class Replay:
                             sent.add(threshold)
         return result
 
-    def simulate(self, rules, first_day=0):
-        cash = INITIAL_CASH
+    def simulate(self, rules, first_day=0, *, capital=INITIAL_CASH, slippage=1):
+        cash = capital
         pos = None
         results = []
         for i in range(first_day,len(self.dates)):
@@ -170,10 +170,11 @@ class Replay:
                         pos.mark = fen(bar.close)
                         if date > pos.bought:
                             if pos.sell or pos.early_exit:
-                                gross = max(1,pos.mark-1)*pos.shares
-                                cash += gross-commission(gross)-(gross+1000)//2000
-                                closed += 1
-                                pos = None
+                                if bar.volume >= pos.shares and minute != 690 and minute < 897:
+                                    gross = max(1,pos.mark-slippage)*pos.shares
+                                    cash += sale_proceeds(gross)
+                                    closed += 1
+                                    pos = None
                             elif (pos.mark*100 <= pos.price*97 or pos.mark*100 >= pos.price*106
                                   or minute>=890):
                                 pos.sell = True
@@ -181,14 +182,12 @@ class Replay:
                     trigger, signal = pending
                     pending = None
                     bar = stocks.get(signal.symbol,{}).get(minute)
-                    if bar and bar.volume>0 and minute-trigger==self.interval:
-                        price = fen(bar.close)+1
+                    if bar and bar.volume>0 and minute-trigger==self.interval and minute != 690 and minute < 897:
+                        price = fen(bar.close)+slippage
                         upper = fen(signal.upper)
                         if rule.chase_bp is None or (price-upper)*10_000<=rule.chase_bp*upper:
                             budget = cash*position_limit//100
-                            shares = (budget//price//100)*100
-                            while shares and shares*price+commission(shares*price)>budget:
-                                shares -= 100
+                            shares = buy_shares(budget,price,int(bar.volume)//100)
                             if shares:
                                 gross = price*shares
                                 cost = gross+commission(gross)
@@ -198,9 +197,18 @@ class Replay:
                                 bought_shares = shares
                 candidates = self.signals[rule.volume][i].get(minute,[])
                 if pos is None and candidates:
-                    signal = min(candidates,key=lambda item: (-item.volume_ratio,item.symbol)
-                                 if rule.strongest else (0,item.symbol))
-                    pending = minute,signal
+                    budget = cash*position_limit//100
+                    ready = []
+                    for signal in candidates:
+                        # The current completed bar alone determines entry eligibility and rank.
+                        bar = stocks[signal.symbol][minute]
+                        ask = fen(bar.close)+slippage
+                        if buy_shares(budget, ask, int(bar.volume)//100):
+                            distance = (bar.close-signal.upper)/signal.upper
+                            ready.append((-signal.volume_ratio if rule.strongest else 0,
+                                          distance,signal.symbol,signal))
+                    if ready:
+                        pending = minute,min(ready)[-1]
             end_equity = cash+(pos.mark*pos.shares if pos else 0)
             result = Day(date,rule,end_equity,closed,purchased,price_paid,bought_shares=bought_shares)
             if purchased and i+1<len(self.dates):
@@ -356,6 +364,15 @@ def section(replay):
         return ["没有可用行情。"]
     selected,eligible = replay.choose_daily()
     base = replay.simulate([BASE]*len(dates))
+    sensitivity = ["### 本金与滑点", "",
+                   "|本金|单边滑点|固定退出参照费后收益|收盘最大回撤|已平仓|",
+                   "|---:|---:|---:|---:|---:|"]
+    for capital in (INITIAL_CASH,500_000):
+        for slip in (1,2):
+            rows = base if (capital,slip)==(INITIAL_CASH,1) else replay.simulate(
+                [BASE]*len(dates),capital=capital,slippage=slip)
+            net,dd = metrics(rows,capital)
+            sensitivity.append(f"|{capital/100:,.0f} 元|{slip} 分|{net:+.2%}|{dd:.2%}|{sum(row.closed for row in rows)}|")
     lines = [
         f"{dates[0]} 至 {dates[-1]} 共 {len(dates)} 日，"
         f"{sum(n*100>=replay.universe_count*80 for n in replay.complete)} 日满足整日覆盖门槛。",
@@ -367,7 +384,7 @@ def section(replay):
     ]
     if not eligible:
         lines.extend(("",f"尚无日期达到滚动选参门槛（至少 {MIN_TRAIN_DAYS} 个覆盖合格的训练日，固定退出基线至少平仓 {MIN_SETTLED_TRADES} 笔）。"))
-        lines.extend(("",*exit_section(replay, base), "", *daily_rows(base)))
+        lines.extend(("",*sensitivity,"",*exit_section(replay, base), "", *daily_rows(base)))
         return lines
     first = eligible[0]
     rolling = replay.simulate(selected,first)
@@ -376,7 +393,7 @@ def section(replay):
                   f"|逐日选择规则（共同验证窗口）|{summary(rolling)}|", "",
                   f"共同验证窗口 {dates[first]} 至 {dates[-1]}，{len(rolling)} 日中有 {len(eligible)} 日满足选参门槛。",
                   "如果某天不满足门槛，沿用旧固定退出基线参与该日验证。", "",
-                  *exit_section(replay, base), "",
+                  *sensitivity, "", *exit_section(replay, base), "",
                   *daily_rows(rolling)))
     return lines
 
@@ -389,7 +406,8 @@ def write_report(root, through, status=None):
              "- 从沪深各抽取 60 只当前上市主板股票，按代码哈希固定样本。早期已退市公司未进入样本，结果有存活偏差。",
              "- 研究日历以样本中至少 30% 股票出现开盘柱为准。选参窗口要求每天至少 80% 股票同时拥有首尾柱，并覆盖至少 95% 的分时栏位。",
              "- 当日用已结束的分时柱确认突破和量比。买入后预测下一交易日收盘高于买入日收盘。方向标签只在核对结果时读取。",
-             "- 按下一根结束且有成交的分时柱价格加一分钱模拟买入，可卖日按退出条件触发后续分时柱并减一分钱估算卖出。次日首根退出方案在下一交易日第一根有成交的柱结束时退出。模拟遵循 T+1、100 股整手及现有费率。",
+             "- 信号柱先按当时可知的价量和仓位上限检查费用后能否买到一手，同刻候选优先考虑距突破位较近的股票。后续可交易分时柱用于估算成交价与数量。",
+             "- 共同对比采用每边一分钱滑点。「本金与滑点」也展示 5,000 元与每边两分钱的结果。模拟遵循 T+1、100 股整手、分时成交量上限及现有费率。",
              "- 五分钟用两根五分钟柱近似确认。历史缺盘口、排队、采集延迟和当时已知的公告快照，无法完整复现主账户成交或涨跌停约束。",
              "- 每个验证日只用此前最多 12 日的费后收益和收盘回撤选规则。候选分别调整量比、追价距离、同刻排序、资金上限和退出。评选分数为收益减去一半最大回撤。门槛未满足时使用现行结构。",
              "- 当前输出用于研究。样本外优势和真实执行尚待检验，结果不自动写入主账户。", ""]
